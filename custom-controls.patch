@@ -1,0 +1,1415 @@
+diff --git a/.gitignore b/.gitignore
+index bbe2736..c6f16ee 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -17,5 +17,8 @@ __pycache__/
+ # IDE
+ .idea/
+ 
++# Controls chosen in the GUI (per machine)
++/user_settings.json
++
+ # Environment variables
+ .env
+diff --git a/core/controls_interaction.py b/core/controls_interaction.py
+index 506abf0..7e65a68 100644
+--- a/core/controls_interaction.py
++++ b/core/controls_interaction.py
+@@ -1,14 +1,17 @@
+ import time
++from typing import Optional
+ 
+ import pydirectinput
+ 
+ from support.app_error_handling import handle_errors
+ from support.app_logging import get_logger
+-from support.constants import fishing_keybind, key_press_duration, mouse_move_duration, reel_click_button, \
+-    reel_click_modifier_key, reel_modifier_press_delay, reel_click_hold_duration, reel_modifier_release_delay, \
+-    reel_click_spray_offsets, reel_click_spray_delay, park_mouse_after_reel, park_mouse_position, \
++from support.constants import key_press_duration, mouse_move_duration, reel_click_button, \
++    reel_modifier_press_delay, reel_click_hold_duration, reel_modifier_release_delay, \
++    reel_click_spray_offsets, reel_click_spray_delay, park_mouse_position, \
+     park_mouse_move_duration, wow_window_title_substring
+ from support.window_utils import focus_game_window
++from support.input_binding import parse_binding, perform_binding, InputBinding
++from support.user_settings import UserSettings
+ 
+ logger = get_logger(__name__)
+ 
+@@ -27,76 +30,98 @@ class ControlsInteraction:
+     interacting with this app's own GUI (e.g. on a second monitor).
+     """
+ 
++    def __init__(self, settings: Optional[UserSettings] = None):
++        """
++        `settings` says which buttons cast / reel in and whether the mouse
++        moves (chosen in the GUI). Defaults: press 1, Shift+right-click on
++        the bobber.
++        """
++        self.settings = settings or UserSettings()
++        self.cast_binding: InputBinding = parse_binding(self.settings.cast_binding)
++        self.reel_binding: InputBinding = parse_binding(self.settings.reel_binding)
++        # Where the last reel-in click happened (the loot window opens there),
++        # or None if it was a key press / the cursor wasn't moved.
++        self.last_reel_click_position: Optional[tuple[int, int]] = None
++
++    @property
++    def leaves_mouse_alone(self) -> bool:
++        """
++        True when reeling in is a click "wherever the cursor is" (mouse
++        binding with move-to-bobber off). The bot then never moves the
++        cursor -- not even to park it -- since the user placed it over the
++        game on purpose, and a parked cursor could even be outside the game
++        window (e.g. on the laptop's own desktop when using RustDesk).
++        """
++        return self.reel_binding.is_mouse and not self.settings.move_mouse_to_bobber
++
+     @handle_errors()
+     def cast_fishing_line(self) -> None:
+-        """Presses the configured fishing keybind to cast the line."""
++        """Sends the configured cast binding (default: press 1)."""
+         focus_game_window(wow_window_title_substring)
+-        logger.info("Casting fishing line (key=%s)", fishing_keybind)
+-        pydirectinput.keyDown(fishing_keybind)
+-        time.sleep(key_press_duration)
+-        pydirectinput.keyUp(fishing_keybind)
++        logger.info("Casting fishing line (%s)", self.cast_binding.describe())
++        perform_binding(self.cast_binding, press_duration=key_press_duration,
++                        hold_delay=reel_modifier_press_delay, release_delay=reel_modifier_release_delay)
+ 
+     @handle_errors()
+     def reel_in_bobber(self, bobber_position: tuple[int, int]) -> None:
+         """
+-        Shift+right-clicks `bobber_position` (absolute screen
+-        coordinates) -- WoW's auto-loot click, which reels in the catch
+-        and loots it in a single action.
+-
+-        WoW's clickable hitbox for the fishing bobber is notoriously
+-        tiny, while `bobber_position` is only the center of a visual
+-        template match and can be a few pixels off from the real
+-        interactable point. Instead of a single click, this tries
+-        several nearby points in a small cross/grid pattern
+-        (`reel_click_spray_offsets`) around the detected position --
+-        any click that misses just lands harmlessly on water, but this
+-        greatly increases the odds that at least one click actually
+-        lands on the bobber.
+-
+-        The modifier key is held for a short delay before, during, and
+-        after each click (instead of an instant click()) because some
+-        games poll modifier key state and can otherwise miss a
+-        just-pressed Shift.
++        Sends the configured reel-in binding (default: Shift+right-click
++        on the bobber -- WoW's auto-loot click, which reels in and loots
++        in one action).
++
++        For a mouse binding with "move mouse to bobber" on, the cursor is
++        moved onto `bobber_position` first (and, if configured, a few
++        nearby points via `reel_click_spray_offsets`). With it off -- e.g.
++        an addon that reels in on a click anywhere -- the click happens
++        wherever the cursor is. A key binding is just pressed.
+ 
+         The mouse is deliberately NOT moved away afterwards: the loot
+         window opens right under the click point, and loot_at() clicks
+-        that same spot to pick the fish up if auto-loot didn't. Call
+-        park_mouse() once looting is done.
++        that same spot. Call park_mouse() once looting is done.
+         """
+         focus_game_window(wow_window_title_substring)
+-        x, y = bobber_position
+-        logger.info("Reeling in (and auto-looting) bobber at (%d, %d), trying %d nearby click points",
+-                    x, y, len(reel_click_spray_offsets))
++        binding = self.reel_binding
++        timing = dict(move_duration=mouse_move_duration, press_duration=reel_click_hold_duration,
++                      hold_delay=reel_modifier_press_delay, release_delay=reel_modifier_release_delay)
+ 
+-        pydirectinput.keyDown(reel_click_modifier_key)
+-        try:
++        if binding.is_mouse and self.settings.move_mouse_to_bobber:
++            x, y = bobber_position
++            logger.info("Reeling in at the bobber (%d, %d): %s", x, y, binding.describe())
+             for offset_index, (dx, dy) in enumerate(reel_click_spray_offsets):
+-                target_x, target_y = x + dx, y + dy
+-                pydirectinput.moveTo(target_x, target_y, duration=mouse_move_duration)
+-                time.sleep(reel_modifier_press_delay)
+-                pydirectinput.mouseDown(button=reel_click_button)
+-                time.sleep(reel_click_hold_duration)
+-                pydirectinput.mouseUp(button=reel_click_button)
+-                time.sleep(reel_modifier_release_delay)
+-
++                perform_binding(binding, position=(x + dx, y + dy), **timing)
+                 if offset_index < len(reel_click_spray_offsets) - 1:
+                     time.sleep(reel_click_spray_delay)
+-        finally:
+-            pydirectinput.keyUp(reel_click_modifier_key)
++            self.last_reel_click_position = (x, y)
++        else:
++            where = "where the cursor is" if binding.is_mouse else "key"
++            logger.info("Reeling in (%s): %s", where, binding.describe())
++            perform_binding(binding, **timing)
++            self.last_reel_click_position = None
+ 
+     @handle_errors()
+     def loot_at(self, position: tuple[int, int]) -> None:
+         """
+-        Plain right-click (no Shift) at `position` -- the spot the reel-in
+-        click used. The loot window opens right under that spot with the
+-        catch in its first slot, so this picks the fish up whenever
+-        auto-loot didn't. If auto-loot already took it, the click just
+-        lands on water and does nothing.
++        Plain right-click (no modifier) where the reel-in click happened.
++        The loot window opens right under that spot with the catch in its
++        first slot, so this picks the fish up whenever auto-loot didn't.
++        If auto-loot already took it, the click just lands on water.
++
++        If the reel-in click didn't move the mouse (click-anywhere addon),
++        the loot window opens under the cursor wherever it is, so the click
++        happens there without moving. Skipped when reeling in is a key:
++        the cursor may be parked in a screen corner, possibly outside the
++        game window.
+         """
++        if not self.reel_binding.is_mouse:
++            logger.info("Reel-in is a key, so no loot click (it only applies to a mouse reel-in).")
++            return
+         focus_game_window(wow_window_title_substring)
+-        x, y = position
+-        logger.info("Clicking the loot slot under (%d, %d) in case the loot window stayed open.", x, y)
+-        pydirectinput.moveTo(x, y, duration=mouse_move_duration)
++        if not self.leaves_mouse_alone:
++            x, y = position
++            logger.info("Clicking the loot slot under (%d, %d) in case the loot window stayed open.", x, y)
++            pydirectinput.moveTo(x, y, duration=mouse_move_duration)
++        else:
++            logger.info("Clicking the loot slot under the cursor in case the loot window stayed open.")
+         pydirectinput.mouseDown(button=reel_click_button)
+         time.sleep(reel_click_hold_duration)
+         pydirectinput.mouseUp(button=reel_click_button)
+@@ -104,11 +129,13 @@ class ControlsInteraction:
+     @handle_errors()
+     def park_mouse(self) -> None:
+         """
+-        Moves the cursor out of the way (see `park_mouse_after_reel` /
+-        `park_mouse_position`) once the catch is looted, so it doesn't sit
+-        over the water -- or over where the next loot window will open.
++        Moves the cursor out of the way (to `park_mouse_position`) before a
++        cast and once the catch is looted, so it doesn't sit over the
++        bobber, the addon's cog, or where the next loot window opens.
++        Skipped when the "park mouse" setting is off, and when reeling in
++        is a click wherever the cursor is (see leaves_mouse_alone).
+         """
+-        if park_mouse_after_reel:
++        if self.settings.park_mouse and not self.leaves_mouse_alone:
+             park_x, park_y = park_mouse_position
+             logger.info("Parking mouse at (%d, %d) after looting.", park_x, park_y)
+             pydirectinput.moveTo(park_x, park_y, duration=park_mouse_move_duration)
+diff --git a/core/fishing_bot.py b/core/fishing_bot.py
+index 281063d..20a5b3a 100644
+--- a/core/fishing_bot.py
++++ b/core/fishing_bot.py
+@@ -9,10 +9,11 @@ from core.ocr_recognition import OcrRecognition
+ from core.screenshot_capture import ScreenshotCapture
+ from support.app_logging import get_logger
+ from support.window_utils import resolve_game_window
++from support.user_settings import UserSettings
+ from support.constants import max_state_machine_iterations, splash_watch_timeout_seconds, \
+     cast_animation_wait_seconds, max_bobber_search_attempts, bobber_search_retry_delay_seconds, \
+     wait_time_between_screenshots, save_splash_watch_screenshots, loot_wait_seconds, \
+-    loot_click_after_reel, loot_window_open_delay_seconds, start_delay_seconds, bobber_motion_check_delay_seconds, \
++    loot_window_open_delay_seconds, start_delay_seconds, bobber_motion_check_delay_seconds, \
+     clear_screenshots_before_each_cast as default_clear_screenshots_before_each_cast, \
+     wow_window_title_substring, gui_window_title
+ 
+@@ -32,11 +33,16 @@ class FishingBot:
+         through the same mechanism as the emergency-stop hotkey.
+     """
+ 
+-    def __init__(self):
++    def __init__(self, settings: Optional[UserSettings] = None):
++        """`settings`: the user's controls (buttons, mouse movement); loaded from user_settings.json if omitted."""
++        self.settings = settings if settings is not None else UserSettings.load()
++        logger.info("Controls -- cast: %s | reel in: %s | move mouse to bobber: %s | loot click: %s | park mouse: %s",
++                    self.settings.cast_binding, self.settings.reel_binding, self.settings.move_mouse_to_bobber,
++                    self.settings.loot_click_after_reel, self.settings.park_mouse)
+         try:
+             self.screenshot_capture = ScreenshotCapture()
+             self.object_detection = ObjectDetection()
+-            self.controls_interaction = ControlsInteraction()
++            self.controls_interaction = ControlsInteraction(self.settings)
+             self.ocr_recognition = OcrRecognition()
+             self.emergency_stop = EmergencyStop()
+         except Exception:
+@@ -229,7 +235,7 @@ class FishingBot:
+                     # TODO: bag-full check once OCR is implemented.
+                     assert bobber_position is not None
+                     waited = 0.0
+-                    if loot_click_after_reel:
++                    if self.settings.loot_click_after_reel:
+                         # Loot window (if auto-loot failed) opens under the
+                         # reel-in click; click the same spot to take the fish.
+                         sleep(loot_window_open_delay_seconds)
+diff --git a/gui/app.py b/gui/app.py
+index 88e2349..ba9e68b 100644
+--- a/gui/app.py
++++ b/gui/app.py
+@@ -19,6 +19,9 @@ from support.constants import gui_window_title, gui_window_size, gui_poll_interv
+     gui_step_color_active, gui_step_color_stopped, gui_step_color_inactive, gui_log_font, \
+     clear_screenshots_before_each_cast
+ from support.window_utils import enable_dpi_awareness
++from support.input_binding import parse_binding, InvalidBindingError
++from support.user_settings import UserSettings, DEFAULT_SETTINGS_PATH
++from gui.binding_recorder import BindingRecorder
+ 
+ logger = get_logger(__name__)
+ 
+@@ -44,6 +47,16 @@ STEP_DISPLAY_NAMES = {
+ }
+ 
+ 
++# Suggestions offered in the Controls drop-downs (any valid binding can be typed or recorded).
++CAST_BINDING_PRESETS = ["1", "2", "3", "f", "ctrl+1", "shift+1"]
++REEL_BINDING_PRESETS = ["shift+right_click", "right_click", "double_right_click", "ctrl+right_click",
++                        "alt+a+right_click", "f"]
++BINDING_HELP_TEXT = ("Join with +, e.g. ctrl+2 or alt+a+right_click. Mouse: left_click, right_click, middle_click "
++                     "(double_right_click for a double click). left/right/up/down are the arrow keys.")
++VALID_COLOR = "#2e7d32"
++INVALID_COLOR = "#b71c1c"
++
++
+ class _QueueLogHandler:
+     """A minimal logging.Handler that pushes formatted records into a queue."""
+ 
+@@ -66,8 +79,10 @@ class _QueueLogHandler:
+ class FishingBotApp:
+     """Main application window: stacked state steps, Start/Stop controls, and a live log panel."""
+ 
+-    def __init__(self, root: tk.Tk):
++    def __init__(self, root: tk.Tk, settings_path=DEFAULT_SETTINGS_PATH):
+         self.root = root
++        self.settings_path = settings_path
++        self.settings = UserSettings.load(settings_path)
+         self.root.title(gui_window_title)
+         self.root.geometry(gui_window_size)
+         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+@@ -115,6 +130,8 @@ class FishingBotApp:
+         self.stop_button = ttk.Button(buttons_frame, text="Stop", command=self._on_stop_clicked, state=tk.DISABLED)
+         self.stop_button.pack(side=tk.LEFT, expand=True, fill=tk.X)
+ 
++        self._build_controls_section(container)
++
+         self.status_label = ttk.Label(container, text="Status: idle", font=("Segoe UI", 9, "italic"))
+         self.status_label.pack(anchor="w", pady=(0, 5))
+ 
+@@ -138,6 +155,129 @@ class FishingBotApp:
+         )
+         self.clear_screenshots_before_each_cast_checkbox.pack(anchor="e", pady=(5, 0))
+ 
++    def _build_controls_section(self, container: ttk.Frame) -> None:
++        """Which buttons cast / reel in, and how the mouse is used. Saved to user_settings.json on Start."""
++        frame = ttk.LabelFrame(container, text="Controls", padding=8)
++        frame.pack(fill=tk.X, pady=(0, 10))
++        frame.columnconfigure(1, weight=1)
++
++        self.cast_binding_var = tk.StringVar(value=self.settings.cast_binding)
++        self.reel_binding_var = tk.StringVar(value=self.settings.reel_binding)
++        self.binding_entries = {}
++        self.record_buttons = {}
++        for row, (name, label, var, presets, what) in enumerate([
++            ("cast_binding", "Cast (fishing):", self.cast_binding_var, CAST_BINDING_PRESETS, "cast your line"),
++            ("reel_binding", "Reel in:", self.reel_binding_var, REEL_BINDING_PRESETS, "reel in the catch"),
++        ]):
++            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6), pady=2)
++            entry = ttk.Combobox(frame, textvariable=var, values=presets)
++            entry.grid(row=row, column=1, sticky="ew", pady=2)
++            button = ttk.Button(frame, text="Record...", width=10,
++                                command=lambda n=name, v=var, w=what: self._on_record_clicked(n, v, w))
++            button.grid(row=row, column=2, padx=(6, 0), pady=2)
++            self.binding_entries[name] = entry
++            self.record_buttons[name] = button
++
++        self.binding_help_label = ttk.Label(frame, text=BINDING_HELP_TEXT, wraplength=500,
++                                            font=("Segoe UI", 8), foreground="#555555")
++        self.binding_help_label.grid(row=2, column=0, columnspan=3, sticky="w", pady=(2, 4))
++
++        self.move_mouse_var = tk.BooleanVar(value=self.settings.move_mouse_to_bobber)
++        self.loot_click_var = tk.BooleanVar(value=self.settings.loot_click_after_reel)
++        self.park_mouse_var = tk.BooleanVar(value=self.settings.park_mouse)
++        self.move_mouse_checkbox = ttk.Checkbutton(
++            frame, variable=self.move_mouse_var,
++            text="Move the mouse onto the bobber to reel in (off = click wherever the cursor is)")
++        self.loot_click_checkbox = ttk.Checkbutton(
++            frame, variable=self.loot_click_var,
++            text="Right-click again to loot if the loot window stays open")
++        self.park_mouse_checkbox = ttk.Checkbutton(
++            frame, variable=self.park_mouse_var,
++            text="Move the mouse out of the way before casting and after looting")
++        for row, checkbox in enumerate((self.move_mouse_checkbox, self.loot_click_checkbox,
++                                        self.park_mouse_checkbox), start=3):
++            checkbox.grid(row=row, column=0, columnspan=3, sticky="w")
++
++        self.controls_summary_label = tk.Label(frame, text="", anchor="w", justify=tk.LEFT, wraplength=500,
++                                               font=("Segoe UI", 9))
++        self.controls_summary_label.grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
++
++        for var in (self.cast_binding_var, self.reel_binding_var, self.move_mouse_var):
++            var.trace_add("write", lambda *_: self._refresh_controls())
++        self._refresh_controls()
++
++    def _settings_from_widgets(self) -> UserSettings:
++        return UserSettings(
++            cast_binding=self.cast_binding_var.get().strip(),
++            reel_binding=self.reel_binding_var.get().strip(),
++            move_mouse_to_bobber=self.move_mouse_var.get(),
++            loot_click_after_reel=self.loot_click_var.get(),
++            park_mouse=self.park_mouse_var.get(),
++        )
++
++    def _refresh_controls(self) -> bool:
++        """
++        Validates the bindings, shows what the bot will do (or what's wrong),
++        greys out options that don't apply, and enables Start only when both
++        bindings are usable. Returns True if the controls are valid.
++        """
++        running = self.bot_thread is not None and self.bot_thread.is_alive()
++        try:
++            cast = parse_binding(self.cast_binding_var.get())
++        except InvalidBindingError as error:
++            cast, cast_error = None, f"Cast: {error}"
++        else:
++            cast_error = None
++        try:
++            reel = parse_binding(self.reel_binding_var.get())
++        except InvalidBindingError as error:
++            reel, reel_error = None, f"Reel in: {error}"
++        else:
++            reel_error = None
++
++        reel_is_mouse = reel is not None and reel.is_mouse
++        moves = reel_is_mouse and self.move_mouse_var.get()
++        if running:
++            for checkbox in (self.move_mouse_checkbox, self.loot_click_checkbox, self.park_mouse_checkbox):
++                checkbox.state(["disabled"])
++        else:
++            self.move_mouse_checkbox.state(["!disabled"] if reel_is_mouse else ["disabled"])
++            self.loot_click_checkbox.state(["!disabled"] if reel_is_mouse else ["disabled"])
++            self.park_mouse_checkbox.state(["!disabled"] if (moves or not reel_is_mouse) else ["disabled"])
++
++        errors = [e for e in (cast_error, reel_error) if e]
++        if errors:
++            self.controls_summary_label.config(text="\n".join(errors), fg=INVALID_COLOR)
++        else:
++            if not reel_is_mouse:
++                where = " (the loot click only applies to a mouse reel-in)"
++            elif moves:
++                where = " on the bobber"
++            else:
++                where = (" wherever the cursor is -- put it over the game, away from the bobber; "
++                         "the bot won't move it")
++            self.controls_summary_label.config(
++                text=f"Cast: {cast.describe()}.   Reel in: {reel.describe()}{where}.", fg=VALID_COLOR)
++        if not running:
++            self.start_button.config(state=tk.NORMAL if not errors else tk.DISABLED)
++        return not errors
++
++    def _set_controls_enabled(self, enabled: bool) -> None:
++        state = ["!disabled"] if enabled else ["disabled"]
++        for widget in list(self.binding_entries.values()) + list(self.record_buttons.values()):
++            widget.state(state)
++        if enabled:
++            self._refresh_controls()
++        else:
++            for checkbox in (self.move_mouse_checkbox, self.loot_click_checkbox, self.park_mouse_checkbox):
++                checkbox.state(["disabled"])
++
++    def _on_record_clicked(self, name: str, var: tk.StringVar, what: str) -> None:
++        def done(text):
++            if text:
++                var.set(text)
++        self.recorder = BindingRecorder(self.root, what, done)
++
+     def _attach_log_queue_handler(self) -> None:
+         import logging
+         queue_handler = _QueueLogHandler(self.log_queue)
+@@ -148,6 +288,15 @@ class FishingBotApp:
+     def _on_start_clicked(self) -> None:
+         if self.bot_thread is not None and self.bot_thread.is_alive():
+             return  # already running
++        if not self._refresh_controls():
++            self.status_label.config(text="Status: fix the controls first")
++            return
++
++        self.settings = self._settings_from_widgets()
++        try:
++            self.settings.save(self.settings_path)
++        except OSError as error:
++            logger.warning("Could not save controls (%s); using them for this run only.", error)
+ 
+         self.start_button.config(state=tk.DISABLED)
+         self.stop_button.config(state=tk.NORMAL)
+@@ -156,6 +305,7 @@ class FishingBotApp:
+ 
+         self.bot_thread = threading.Thread(target=self._run_bot, daemon=True)
+         self.bot_thread.start()
++        self._set_controls_enabled(False)
+ 
+     def _on_stop_clicked(self) -> None:
+         if self.bot is not None:
+@@ -189,7 +339,7 @@ class FishingBotApp:
+ 
+     def _run_bot(self) -> None:
+         try:
+-            self.bot = FishingBot()
++            self.bot = FishingBot(settings=self.settings)
+             self.bot.run(
+                 on_state_change=self.state_queue.put,
+                 clear_screenshots_before_each_cast=self.clear_screenshots_before_each_cast_var.get(),
+@@ -205,6 +355,7 @@ class FishingBotApp:
+         self.start_button.config(state=tk.NORMAL)
+         self.stop_button.config(state=tk.DISABLED)
+         self.status_label.config(text="Status: stopped")
++        self._set_controls_enabled(True)
+ 
+     # ----- Polling (runs on the main/UI thread) --------------------------------
+ 
+diff --git a/gui/binding_recorder.py b/gui/binding_recorder.py
+new file mode 100644
+index 0000000..99d89e1
+--- /dev/null
++++ b/gui/binding_recorder.py
+@@ -0,0 +1,154 @@
++"""
++"Record..." dialog for the Controls section: the user presses the key,
++key combination, or mouse click they use in game, and it is turned into
++binding text such as "1", "ctrl+2", "shift+right_click" or
++"alt+a+double_right_click".
++
++How a recording ends:
++  - releasing any key (with no click) -> the keys held so far, e.g. "ctrl+2";
++  - a mouse click -> keys held at that moment + the click, e.g. "alt+a+right_click";
++    a second click of the same button within DOUBLE_CLICK_MS makes it a double click;
++  - Escape with nothing held cancels.
++"""
++
++import tkinter as tk
++from tkinter import ttk
++from typing import Callable, Optional
++
++from support.input_binding import VALID_KEYS
++
++DOUBLE_CLICK_MS = 400
++
++# Tk keysym (lower-case) -> pydirectinput key name, for names that differ.
++TK_KEYSYM_TO_KEY = {
++    'shift_l': 'shift', 'shift_r': 'shift', 'control_l': 'ctrl', 'control_r': 'ctrl',
++    'alt_l': 'alt', 'alt_r': 'alt', 'meta_l': 'alt', 'meta_r': 'alt', 'super_l': 'win', 'super_r': 'win',
++    'win_l': 'win', 'win_r': 'win', 'return': 'enter', 'escape': 'esc', 'prior': 'pageup', 'next': 'pagedown',
++    'caps_lock': 'capslock', 'num_lock': 'numlock', 'scroll_lock': 'scrolllock', 'print': 'printscreen',
++    'minus': '-', 'equal': '=', 'bracketleft': '[', 'bracketright': ']', 'semicolon': ';', 'comma': ',',
++    'period': '.', 'slash': '/', 'backslash': '\\', 'grave': '`', 'quoteleft': '`', 'app': 'apps',
++}
++TK_MOUSE_BUTTONS = {1: 'left', 2: 'middle', 3: 'right'}
++MODIFIER_ORDER = ('ctrl', 'shift', 'alt', 'win')
++
++
++def tk_event_to_key(keysym: str, char: str = '') -> Optional[str]:
++    """pydirectinput key name for a Tk key event, or None if the key can't be sent by the bot."""
++    name = (keysym or '').lower()
++    if name.startswith('kp_'):
++        return None  # numpad keys: WoW treats them as different from the top-row keys, and the bot can't send them
++    name = TK_KEYSYM_TO_KEY.get(name, name)
++    if name in VALID_KEYS:
++        return name
++    if char and len(char) == 1 and char.lower() in VALID_KEYS:
++        return char.lower()
++    return None
++
++
++def combine(keys: list[str], mouse_button: Optional[str] = None, clicks: int = 1) -> str:
++    """Binding text: modifiers first (ctrl, shift, alt, win), then other keys in pressed order, then the click."""
++    ordered = [m for m in MODIFIER_ORDER if m in keys] + [k for k in keys if k not in MODIFIER_ORDER]
++    parts = list(ordered)
++    if mouse_button:
++        parts.append(('double_' if clicks == 2 else '') + f'{mouse_button}_click')
++    return '+'.join(parts)
++
++
++class BindingRecorder:
++    """Small modal window that records one binding and passes its text to `on_done` (None if cancelled)."""
++
++    def __init__(self, parent: tk.Misc, what: str, on_done: Callable[[Optional[str]], None]):
++        self.on_done = on_done
++        self.pressed: list[str] = []
++        self.pending_click: Optional[tuple[str, list[str]]] = None  # (button, keys held at the click)
++        self.pending_after_id = None
++        self.finished = False
++
++        self.window = tk.Toplevel(parent)
++        self.window.title(f"Record: {what}")
++        self.window.transient(parent)
++        self.window.resizable(False, False)
++        frame = ttk.Frame(self.window, padding=16)
++        frame.pack(fill=tk.BOTH, expand=True)
++        ttk.Label(frame, text=f"Press what you use in game to {what}.",
++                  font=("Segoe UI", 10, "bold")).pack(anchor="w")
++        ttk.Label(frame, justify=tk.LEFT, text=(
++            "Click inside this box for mouse buttons (double-click for a double click).\n"
++            "For combinations, hold the keys, then press the last key or click,\n"
++            "e.g. hold Alt and A, then right-click.  Esc cancels.")).pack(anchor="w", pady=(6, 8))
++        self.capture_area = tk.Label(frame, text="waiting...", width=40, height=4, relief=tk.SUNKEN,
++                                     bg="#f5f5f5", font=("Segoe UI", 11))
++        self.capture_area.pack(fill=tk.X)
++        self.message = ttk.Label(frame, text="", foreground="#b71c1c")
++        self.message.pack(anchor="w", pady=(6, 0))
++        ttk.Button(frame, text="Cancel", command=lambda: self.finish(None)).pack(anchor="e", pady=(8, 0))
++
++        for widget in (self.window, self.capture_area):
++            widget.bind("<KeyPress>", self.on_key_press)
++            widget.bind("<KeyRelease>", self.on_key_release)
++            widget.bind("<ButtonPress>", self.on_button_press)
++        self.window.protocol("WM_DELETE_WINDOW", lambda: self.finish(None))
++        self.window.grab_set()
++        self.window.focus_force()
++        self.capture_area.focus_set()
++
++    # ----- events --------------------------------------------------------------
++
++    def on_key_press(self, event) -> str:
++        if self.finished:
++            return "break"
++        if event.keysym == "Escape" and not self.pressed:
++            self.finish(None)
++            return "break"
++        key = tk_event_to_key(event.keysym, getattr(event, "char", ""))
++        if key is None:
++            hint = " -- numpad keys aren't supported; bind fishing to a normal key" \
++                if str(event.keysym).lower().startswith("kp_") else ""
++            self.message.config(text=f"'{event.keysym}' can't be sent by the bot{hint}.")
++            return "break"
++        if key not in self.pressed:
++            self.pressed.append(key)
++        self.capture_area.config(text=combine(self.pressed) + " ...")
++        return "break"
++
++    def on_key_release(self, event) -> str:
++        if self.finished or self.pending_click is not None:
++            return "break"
++        if self.pressed:
++            self.finish(combine(self.pressed))
++        return "break"
++
++    def on_button_press(self, event) -> str:
++        if self.finished:
++            return "break"
++        button = TK_MOUSE_BUTTONS.get(getattr(event, "num", None))
++        if button is None:
++            return "break"
++        if self.pending_click is not None and self.pending_click[0] == button:
++            # second click of the same button in time -> double click
++            self.window.after_cancel(self.pending_after_id)
++            held = self.pending_click[1]
++            self.pending_click = None
++            self.finish(combine(held, button, clicks=2))
++            return "break"
++        self.pending_click = (button, list(self.pressed))
++        self.capture_area.config(text=combine(self.pressed, button) + " (click again for a double click)")
++        self.pending_after_id = self.window.after(DOUBLE_CLICK_MS, self._finish_single_click)
++        return "break"
++
++    def _finish_single_click(self) -> None:
++        if self.pending_click is not None and not self.finished:
++            button, held = self.pending_click
++            self.pending_click = None
++            self.finish(combine(held, button))
++
++    def finish(self, text: Optional[str]) -> None:
++        if self.finished:
++            return
++        self.finished = True
++        try:
++            self.window.grab_release()
++            self.window.destroy()
++        except tk.TclError:
++            pass
++        self.on_done(text)
+diff --git a/support/constants.py b/support/constants.py
+index cf3f068..a9ee293 100644
+--- a/support/constants.py
++++ b/support/constants.py
+@@ -310,7 +310,7 @@ wow_window_title_substring = "World of Warcraft"  # used to find & focus the gam
+ 
+ #region GUI Constants
+ gui_window_title = "WoW Fishing Bot"
+-gui_window_size = "560x660"
++gui_window_size = "580x900"
+ gui_poll_interval_ms = 150  # how often the GUI polls the background bot thread's log/state queue
+ gui_step_color_active = "#2e7d32"  # green background for the currently active step
+ gui_step_color_stopped = "#b71c1c"  # red background for the STOPPED step when reached
+diff --git a/support/input_binding.py b/support/input_binding.py
+new file mode 100644
+index 0000000..959296a
+--- /dev/null
++++ b/support/input_binding.py
+@@ -0,0 +1,181 @@
++"""
++User-configurable input bindings, e.g. for casting and reeling in.
++
++A binding is written as names joined with "+". Everything before the
++last name is held down; the last name is pressed (a key) or clicked (a
++mouse button):
++
++    "1"                   press 1
++    "ctrl+2"              hold Ctrl, press 2
++    "right_click"         right-click
++    "double_right_click"  double right-click
++    "shift+right_click"   hold Shift, right-click (WoW's auto-loot click)
++    "alt+a+right_click"   hold Alt and A, right-click
++
++Key names are pydirectinput's (letters, digits, f1-f12, shift, ctrl, alt,
++space, enter, tab, esc, up/down/left/right, ...). Note that "left" and
++"right" are the ARROW keys -- mouse buttons are "left_click",
++"right_click" and "middle_click" (prefix "double_" for a double click).
++"""
++
++import time
++from dataclasses import dataclass
++from typing import Optional
++
++import pydirectinput
++
++from support.app_logging import get_logger
++
++logger = get_logger(__name__)
++
++# Every key name pydirectinput 1.0.4 can send (its KEYBOARD_MAPPING).
++VALID_KEYS = frozenset([
++    'escape', 'esc', 'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'f9', 'f10', 'f11', 'f12',
++    'printscreen', 'prntscrn', 'prtsc', 'prtscr', 'scrolllock', 'pause', '`',
++    '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 'backspace', 'insert', 'home', 'pageup',
++    'pagedown', 'numlock', 'divide', 'multiply', 'subtract', 'add', 'decimal', 'tab',
++    'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\\', 'del', 'delete', 'end', 'capslock',
++    'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', 'enter', 'return', 'shift', 'shiftleft',
++    'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 'shiftright', 'ctrl', 'ctrlleft', 'win', 'winleft',
++    'alt', 'altleft', 'space', 'altright', 'winright', 'apps', 'ctrlright', 'up', 'left', 'down', 'right',
++])
++
++# Friendly spellings accepted in addition to the names above.
++KEY_ALIASES = {
++    'control': 'ctrl', 'spacebar': 'space', 'escape': 'esc', 'windows': 'win', 'menu': 'apps',
++    'arrow_up': 'up', 'arrow_down': 'down', 'arrow_left': 'left', 'arrow_right': 'right',
++}
++
++# mouse token -> (pydirectinput button, number of clicks)
++MOUSE_ACTIONS = {
++    'left_click': ('left', 1), 'right_click': ('right', 1), 'middle_click': ('middle', 1),
++    'double_left_click': ('left', 2), 'double_right_click': ('right', 2), 'double_middle_click': ('middle', 2),
++}
++MOUSE_ALIASES = {
++    'lmb': 'left_click', 'rmb': 'right_click', 'mmb': 'middle_click',
++    'left_mouse': 'left_click', 'right_mouse': 'right_click', 'middle_mouse': 'middle_click',
++    'double_lmb': 'double_left_click', 'double_rmb': 'double_right_click', 'double_mmb': 'double_middle_click',
++}
++
++MODIFIER_KEYS = ('ctrl', 'ctrlleft', 'ctrlright', 'shift', 'shiftleft', 'shiftright',
++                 'alt', 'altleft', 'altright', 'win', 'winleft', 'winright')
++
++
++class InvalidBindingError(ValueError):
++    """Raised for a binding text that can't be parsed; the message says what's wrong."""
++
++
++@dataclass(frozen=True)
++class InputBinding:
++    held_keys: tuple[str, ...] = ()
++    key: Optional[str] = None            # pressed key, if this binding ends in a key
++    mouse_button: Optional[str] = None   # "left" / "right" / "middle", if it ends in a click
++    clicks: int = 1                      # 2 for a double click
++
++    @property
++    def is_mouse(self) -> bool:
++        return self.mouse_button is not None
++
++    def __str__(self) -> str:
++        """Canonical text form, e.g. 'alt+a+right_click'."""
++        if self.is_mouse:
++            last = ('double_' if self.clicks == 2 else '') + f'{self.mouse_button}_click'
++        else:
++            last = self.key
++        return '+'.join(list(self.held_keys) + [last])
++
++    def describe(self) -> str:
++        """Human-readable form for the GUI, e.g. 'hold Alt + A, double right-click'."""
++        if self.is_mouse:
++            action = ('double ' if self.clicks == 2 else '') + f'{self.mouse_button}-click'
++        else:
++            action = f'press {self.key.upper() if len(self.key) == 1 else self.key}'
++        if self.held_keys:
++            held = ' + '.join(k.capitalize() if len(k) > 1 else k.upper() for k in self.held_keys)
++            return f'hold {held}, {action}'
++        return action
++
++
++def _normalize_token(token: str) -> str:
++    token = token.strip().lower()
++    if token == ' ':
++        return 'space'
++    token = '_'.join(token.split())  # "double right click" -> "double_right_click"
++    token = MOUSE_ALIASES.get(token, token)
++    return KEY_ALIASES.get(token, token)
++
++
++def parse_binding(text: str) -> InputBinding:
++    """Parses e.g. 'alt+a+right_click' into an InputBinding. Raises InvalidBindingError."""
++    if text is None or not str(text).strip():
++        raise InvalidBindingError("empty -- enter a key (e.g. 1) or a click (e.g. right_click)")
++    raw_tokens = str(text).split('+')
++    if any(not t.strip() for t in raw_tokens):
++        raise InvalidBindingError(f"'{text}' has an empty part (use 'add' for the numpad + key)")
++    tokens = [_normalize_token(t) for t in raw_tokens]
++
++    mouse_positions = [i for i, t in enumerate(tokens) if t in MOUSE_ACTIONS]
++    if len(mouse_positions) > 1:
++        raise InvalidBindingError("only one mouse click per binding")
++    if mouse_positions and mouse_positions[0] != len(tokens) - 1:
++        raise InvalidBindingError("the mouse click must come last, e.g. shift+right_click")
++
++    keys = tokens[:-1] if mouse_positions else tokens
++    for key in keys:
++        if key not in VALID_KEYS:
++            hint = " (for mouse buttons use left_click / right_click / middle_click)" \
++                if key in ('mouse', 'click', 'right_button', 'left_button') else ""
++            raise InvalidBindingError(f"unknown key '{key}'{hint}")
++    if len(set(tokens)) != len(tokens):
++        raise InvalidBindingError(f"'{text}' repeats a key")
++
++    if mouse_positions:
++        button, clicks = MOUSE_ACTIONS[tokens[-1]]
++        return InputBinding(held_keys=tuple(keys), mouse_button=button, clicks=clicks)
++    return InputBinding(held_keys=tuple(keys[:-1]), key=keys[-1])
++
++
++def perform_binding(binding: InputBinding,
++                    position: Optional[tuple[int, int]] = None,
++                    move_duration: float = 0.05,
++                    press_duration: float = 0.04,
++                    hold_delay: float = 0.05,
++                    release_delay: float = 0.05,
++                    double_click_gap: float = 0.05) -> None:
++    """
++    Sends `binding`. Held keys go down first (with a short delay, since
++    some games poll modifier state and miss a just-pressed key), then the
++    key press or mouse click(s), then the held keys are released in
++    reverse order -- always, even if something fails midway.
++
++    For a mouse binding, `position` (absolute screen coordinates) moves
++    the cursor there first; with no position it clicks wherever the
++    cursor is.
++    """
++    for held in binding.held_keys:
++        pydirectinput.keyDown(held)
++    try:
++        if binding.held_keys:
++            time.sleep(hold_delay)
++
++        if binding.is_mouse:
++            if position is not None:
++                pydirectinput.moveTo(position[0], position[1], duration=move_duration)
++                if binding.held_keys:
++                    time.sleep(hold_delay)
++            for click_index in range(binding.clicks):
++                pydirectinput.mouseDown(button=binding.mouse_button)
++                time.sleep(press_duration)
++                pydirectinput.mouseUp(button=binding.mouse_button)
++                if click_index < binding.clicks - 1:
++                    time.sleep(double_click_gap)
++        else:
++            pydirectinput.keyDown(binding.key)
++            time.sleep(press_duration)
++            pydirectinput.keyUp(binding.key)
++
++        if binding.held_keys:
++            time.sleep(release_delay)
++    finally:
++        for held in reversed(binding.held_keys):
++            pydirectinput.keyUp(held)
+diff --git a/support/user_settings.py b/support/user_settings.py
+new file mode 100644
+index 0000000..ed5f74c
+--- /dev/null
++++ b/support/user_settings.py
+@@ -0,0 +1,93 @@
++"""
++Settings the user picks in the GUI (which buttons cast / reel in, whether
++the mouse moves, ...), saved to user_settings.json in the project folder
++so they survive restarts and are also used by `python main.py`.
++
++Defaults come from support/constants.py, so a fresh install behaves
++exactly as before: press 1 to cast, Shift+right-click on the bobber to
++reel in.
++"""
++
++import json
++from dataclasses import dataclass, asdict, fields
++from pathlib import Path
++from typing import Optional
++
++from support.app_logging import get_logger
++from support.constants import fishing_keybind, reel_click_modifier_key, reel_click_button, \
++    loot_click_after_reel, park_mouse_after_reel
++from support.input_binding import parse_binding, InvalidBindingError
++
++logger = get_logger(__name__)
++
++SETTINGS_FILE_NAME = "user_settings.json"
++DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parent.parent / SETTINGS_FILE_NAME
++
++
++@dataclass
++class UserSettings:
++    # What casts the fishing line, e.g. "1", "f", "ctrl+2".
++    cast_binding: str = fishing_keybind
++    # What reels in the catch, e.g. "shift+right_click", "right_click", "double_right_click", "alt+a+right_click".
++    reel_binding: str = f"{reel_click_modifier_key}+{reel_click_button}_click"
++    # Move the mouse onto the bobber before a reel-in click. Turn off if an
++    # addon lets a click anywhere reel in (the click then happens wherever
++    # the cursor is). Ignored when the reel binding is a key.
++    move_mouse_to_bobber: bool = True
++    # Click once more where the loot window opens, in case auto-loot didn't take the catch.
++    loot_click_after_reel: bool = loot_click_after_reel
++    # Move the cursor to a corner before each cast and after looting, so it
++    # doesn't cover the bobber or the addon's cog.
++    park_mouse: bool = park_mouse_after_reel
++
++    def validation_errors(self) -> dict[str, str]:
++        """{field name: problem} for bindings that can't be used; empty if all is well."""
++        errors = {}
++        for name in ("cast_binding", "reel_binding"):
++            try:
++                parse_binding(getattr(self, name))
++            except InvalidBindingError as error:
++                errors[name] = str(error)
++        return errors
++
++    @classmethod
++    def load(cls, path: Optional[Path] = None) -> "UserSettings":
++        """
++        Reads the settings file. Missing file -> defaults. Unknown entries
++        are ignored and unusable values fall back to their default (with a
++        warning), so a hand-edited file can never stop the bot starting.
++        """
++        path = Path(path or DEFAULT_SETTINGS_PATH)
++        settings = cls()
++        if not path.exists():
++            return settings
++        try:
++            data = json.loads(path.read_text(encoding="utf-8"))
++        except (OSError, ValueError) as error:
++            logger.warning("Could not read %s (%s); using default controls.", path.name, error)
++            return settings
++        if not isinstance(data, dict):
++            logger.warning("%s is not a settings object; using default controls.", path.name)
++            return settings
++
++        defaults = cls()
++        for field in fields(cls):
++            if field.name not in data:
++                continue
++            value = data[field.name]
++            expected = type(getattr(defaults, field.name))
++            if not isinstance(value, expected):
++                logger.warning("Ignoring %s=%r in %s (expected %s).", field.name, value, path.name, expected.__name__)
++                continue
++            setattr(settings, field.name, value)
++
++        for name, problem in settings.validation_errors().items():
++            logger.warning("Ignoring %s=%r in %s: %s. Using the default '%s'.",
++                           name, getattr(settings, name), path.name, problem, getattr(defaults, name))
++            setattr(settings, name, getattr(defaults, name))
++        return settings
++
++    def save(self, path: Optional[Path] = None) -> None:
++        path = Path(path or DEFAULT_SETTINGS_PATH)
++        path.write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
++        logger.info("Saved controls to %s.", path.name)
+diff --git a/tests/test_core/test_controls_interraction.py b/tests/test_core/test_controls_interraction.py
+index 32140c9..fa34f8b 100644
+--- a/tests/test_core/test_controls_interraction.py
++++ b/tests/test_core/test_controls_interraction.py
+@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, call
+ import pytest
+ 
+ import core.controls_interaction as controls_interaction_module
++import support.input_binding as input_binding_module
+ from support.constants import fishing_keybind, key_press_duration, mouse_move_duration, \
+     reel_click_button, reel_click_modifier_key, reel_modifier_press_delay, reel_click_hold_duration, \
+     reel_modifier_release_delay, reel_click_spray_offsets, reel_click_spray_delay, park_mouse_position, \
+@@ -17,6 +18,7 @@ def mock_pydirectinput(monkeypatch):
+     """
+     mock = MagicMock()
+     monkeypatch.setattr(controls_interaction_module, "pydirectinput", mock)
++    monkeypatch.setattr(input_binding_module, "pydirectinput", mock)  # bindings send input from there
+     return mock
+ 
+ 
+@@ -196,3 +198,83 @@ def test_cast_fishing_line_propagates_errors_via_handle_errors(objects, mock_pyd
+ 
+     with pytest.raises(OSError):
+         controls_interaction.cast_fishing_line()
++
++
++# ----- Custom controls (chosen in the GUI) -----------------------------------------
++
++from core.controls_interaction import ControlsInteraction
++from support.user_settings import UserSettings
++
++
++def make(**settings):
++    return ControlsInteraction(UserSettings(**settings))
++
++
++def test_custom_cast_combo(mock_pydirectinput):
++    make(cast_binding="ctrl+2").cast_fishing_line()
++
++    assert mock_pydirectinput.mock_calls == [call.keyDown("ctrl"), call.keyDown("2"), call.keyUp("2"),
++                                             call.keyUp("ctrl")]
++
++
++def test_custom_cast_can_be_a_click(mock_pydirectinput):
++    make(cast_binding="middle_click").cast_fishing_line()
++
++    mock_pydirectinput.mouseDown.assert_called_once_with(button="middle")
++    mock_pydirectinput.moveTo.assert_not_called()  # casting never moves the mouse
++
++
++def test_reel_combo_moves_to_bobber_when_enabled(mock_pydirectinput, monkeypatch):
++    monkeypatch.setattr(controls_interaction_module, "reel_click_spray_offsets", [(0, 0)])
++    make(reel_binding="alt+a+double_right_click", move_mouse_to_bobber=True).reel_in_bobber((300, 400))
++
++    assert mock_pydirectinput.mock_calls == [
++        call.keyDown("alt"), call.keyDown("a"),
++        call.moveTo(300, 400, duration=mouse_move_duration),
++        call.mouseDown(button="right"), call.mouseUp(button="right"),
++        call.mouseDown(button="right"), call.mouseUp(button="right"),
++        call.keyUp("a"), call.keyUp("alt"),
++    ]
++
++
++def test_reel_click_wherever_the_cursor_is_never_moves_the_mouse(mock_pydirectinput):
++    """Click-anywhere addon: reel, loot and parking must all leave the cursor where the user put it."""
++    controls = make(reel_binding="right_click", move_mouse_to_bobber=False, park_mouse=True)
++
++    controls.park_mouse()
++    controls.reel_in_bobber((300, 400))
++    controls.loot_at((300, 400))
++    controls.park_mouse()
++
++    mock_pydirectinput.moveTo.assert_not_called()
++    assert mock_pydirectinput.mouseDown.call_count == 2  # reel click + loot click, both in place
++
++
++def test_reel_with_a_key(mock_pydirectinput):
++    controls = make(reel_binding="f")
++
++    controls.reel_in_bobber((300, 400))
++    controls.loot_at((300, 400))   # no loot click for a key reel-in
++
++    assert mock_pydirectinput.mock_calls == [call.keyDown("f"), call.keyUp("f")]
++
++
++def test_park_mouse_can_be_turned_off(mock_pydirectinput):
++    make(park_mouse=False).park_mouse()
++
++    mock_pydirectinput.moveTo.assert_not_called()
++
++
++def test_default_controls_unchanged(mock_pydirectinput, monkeypatch):
++    """No settings = the original behaviour: press 1; Shift+right-click on the bobber."""
++    monkeypatch.setattr(controls_interaction_module, "reel_click_spray_offsets", [(0, 0)])
++    controls = ControlsInteraction()
++
++    controls.cast_fishing_line()
++    controls.reel_in_bobber((5, 6))
++
++    assert mock_pydirectinput.mock_calls == [
++        call.keyDown("1"), call.keyUp("1"),
++        call.keyDown("shift"), call.moveTo(5, 6, duration=mouse_move_duration),
++        call.mouseDown(button="right"), call.mouseUp(button="right"), call.keyUp("shift"),
++    ]
+diff --git a/tests/test_core/test_fishing_bot.py b/tests/test_core/test_fishing_bot.py
+index 63b4704..ef857b8 100644
+--- a/tests/test_core/test_fishing_bot.py
++++ b/tests/test_core/test_fishing_bot.py
+@@ -35,6 +35,8 @@ def mocks(monkeypatch):
+     monkeypatch.setattr(fishing_bot_module, "ControlsInteraction", MagicMock(return_value=controls_interaction))
+     monkeypatch.setattr(fishing_bot_module, "OcrRecognition", MagicMock(return_value=ocr_recognition))
+     monkeypatch.setattr(fishing_bot_module, "EmergencyStop", MagicMock(return_value=emergency_stop))
++    # Never read the real user_settings.json in tests: use the defaults.
++    monkeypatch.setattr(fishing_bot_module.UserSettings, "load", classmethod(lambda cls, path=None: cls()))
+     resolve_game_window = MagicMock(return_value=None)
+     monkeypatch.setattr(fishing_bot_module, "resolve_game_window", resolve_game_window)
+ 
+@@ -425,3 +427,26 @@ def test_parks_mouse_before_every_cast(mocks):
+     FishingBot().run()
+ 
+     assert order[:2] == ["park", "cast"]
++
++
++def test_loot_click_can_be_turned_off_in_settings(mocks, mock_sleep):
++    from support.user_settings import UserSettings
++
++    mocks["object_detection"].find_bobber.return_value = (10, 20)
++    mocks["object_detection"].detect_splash.return_value = True
++    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * (start_delay_seconds + 7) + [True] * 100
++
++    FishingBot(settings=UserSettings(loot_click_after_reel=False)).run()
++
++    mocks["controls_interaction"].reel_in_bobber.assert_called_once()
++    mocks["controls_interaction"].loot_at.assert_not_called()
++
++
++def test_settings_are_handed_to_the_controls(mocks, monkeypatch):
++    from support.user_settings import UserSettings
++    import core.fishing_bot as fishing_bot_module
++
++    settings = UserSettings(cast_binding="ctrl+2")
++    FishingBot(settings=settings)
++
++    fishing_bot_module.ControlsInteraction.assert_called_with(settings)
+diff --git a/tests/test_gui/test_app.py b/tests/test_gui/test_app.py
+index 306c276..05a8028 100644
+--- a/tests/test_gui/test_app.py
++++ b/tests/test_gui/test_app.py
+@@ -15,7 +15,8 @@ class FakeFishingBot:
+ 
+     instances = []
+ 
+-    def __init__(self):
++    def __init__(self, settings=None):
++        self.settings = settings
+         self.request_stop_called = False
+         self.shutdown_called = False
+         self.run_called_with_callback = None
+@@ -52,11 +53,17 @@ def root():
+ 
+ 
+ @pytest.fixture
+-def app(root):
++def settings_path(tmp_path):
++    """A throwaway settings file, so tests never read or overwrite the real user_settings.json."""
++    return tmp_path / "user_settings.json"
++
++
++@pytest.fixture
++def app(root, settings_path):
+     root_logger = logging.getLogger()
+     handlers_before = list(root_logger.handlers)
+ 
+-    application = FishingBotApp(root)
++    application = FishingBotApp(root, settings_path=settings_path)
+ 
+     yield application
+ 
+@@ -324,3 +331,131 @@ def test_on_close_does_not_raise_when_bot_never_started(app):
+     app.bot_thread = None
+ 
+     app._on_close()  # should not raise
++
++
++
++# ----- Controls section ----------------------------------------------------------
++
++import json
++from gui.binding_recorder import BindingRecorder, tk_event_to_key, combine
++from support.user_settings import UserSettings
++
++
++def test_controls_show_saved_settings(root, settings_path):
++    UserSettings(cast_binding="ctrl+2", reel_binding="right_click", move_mouse_to_bobber=False).save(settings_path)
++
++    application = FishingBotApp(root, settings_path=settings_path)
++
++    assert application.cast_binding_var.get() == "ctrl+2"
++    assert application.reel_binding_var.get() == "right_click"
++    assert application.move_mouse_var.get() is False
++
++
++def test_invalid_binding_disables_start_and_explains(app):
++    app.cast_binding_var.set("mouse")
++
++    assert str(app.start_button["state"]) == "disabled"
++    assert "unknown key 'mouse'" in app.controls_summary_label["text"]
++
++    app.cast_binding_var.set("2")
++
++    assert str(app.start_button["state"]) == "normal"
++    assert "press 2" in app.controls_summary_label["text"]
++
++
++def test_options_that_do_not_apply_are_greyed_out(app):
++    app.reel_binding_var.set("f")   # key reel-in: no mouse options
++    assert app.move_mouse_checkbox.instate(["disabled"])
++    assert app.loot_click_checkbox.instate(["disabled"])
++    assert not app.park_mouse_checkbox.instate(["disabled"])
++
++    app.reel_binding_var.set("right_click")
++    app.move_mouse_var.set(False)   # click wherever the cursor is: the bot never moves the mouse
++    assert not app.move_mouse_checkbox.instate(["disabled"])
++    assert app.park_mouse_checkbox.instate(["disabled"])
++    assert "wherever the cursor is" in app.controls_summary_label["text"]
++
++
++def test_start_saves_controls_and_passes_them_to_the_bot(app, monkeypatch, settings_path):
++    monkeypatch.setattr(gui_app_module, "FishingBot", FakeFishingBot)
++    app.cast_binding_var.set("ctrl+2")
++    app.reel_binding_var.set("alt+a+double_right_click")
++    app.move_mouse_var.set(False)
++
++    app._on_start_clicked()
++    run_mainloop_briefly(app)
++
++    saved = json.loads(settings_path.read_text())
++    assert saved["cast_binding"] == "ctrl+2"
++    assert saved["reel_binding"] == "alt+a+double_right_click"
++    assert saved["move_mouse_to_bobber"] is False
++    assert FakeFishingBot.instances[0].settings.reel_binding == "alt+a+double_right_click"
++
++
++def test_start_with_invalid_controls_does_nothing(app, monkeypatch, settings_path):
++    monkeypatch.setattr(gui_app_module, "FishingBot", FakeFishingBot)
++    app.reel_binding_var.set("right_click+shift")
++
++    app._on_start_clicked()
++
++    assert FakeFishingBot.instances == []
++    assert not settings_path.exists()
++
++
++# ----- Record... dialog ------------------------------------------------------------
++
++class FakeEvent:
++    def __init__(self, keysym="", char="", num=None):
++        self.keysym, self.char, self.num = keysym, char, num
++
++
++@pytest.mark.parametrize("keysym, char, expected", [
++    ("1", "1", "1"), ("a", "a", "a"), ("A", "A", "a"), ("Shift_L", "", "shift"), ("Control_R", "", "ctrl"),
++    ("Alt_L", "", "alt"), ("F5", "", "f5"), ("space", " ", "space"), ("Return", "\r", "enter"),
++    ("minus", "-", "-"), ("Left", "", "left"), ("KP_1", "1", None), ("KP_Enter", "", None),
++])
++def test_tk_keys_map_to_bot_key_names(keysym, char, expected):
++    assert tk_event_to_key(keysym, char) == expected
++
++
++def test_combine_puts_modifiers_first():
++    assert combine(["a", "alt"], "right") == "alt+a+right_click"
++    assert combine(["2", "ctrl"]) == "ctrl+2"
++    assert combine([], "right", clicks=2) == "double_right_click"
++
++
++def record(root, events):
++    results = []
++    recorder = BindingRecorder(root, "test", results.append)
++    for kind, event in events:
++        getattr(recorder, kind)(event)
++    return recorder, results
++
++
++def test_record_single_key(root):
++    _, results = record(root, [("on_key_press", FakeEvent("1", "1")), ("on_key_release", FakeEvent("1", "1"))])
++    assert results == ["1"]
++
++
++def test_record_key_combo(root):
++    _, results = record(root, [("on_key_press", FakeEvent("Control_L")), ("on_key_press", FakeEvent("2", "2")),
++                               ("on_key_release", FakeEvent("2", "2"))])
++    assert results == ["ctrl+2"]
++
++
++def test_record_keys_plus_click_waits_for_possible_double_click(root):
++    recorder, results = record(root, [("on_key_press", FakeEvent("Alt_L")), ("on_key_press", FakeEvent("a", "a")),
++                                      ("on_button_press", FakeEvent(num=3))])
++    assert results == []          # still waiting to see if a second click comes
++    recorder._finish_single_click()
++    assert results == ["alt+a+right_click"]
++
++
++def test_record_double_click(root):
++    _, results = record(root, [("on_button_press", FakeEvent(num=3)), ("on_button_press", FakeEvent(num=3))])
++    assert results == ["double_right_click"]
++
++
++def test_record_escape_cancels(root):
++    _, results = record(root, [("on_key_press", FakeEvent("Escape"))])
++    assert results == [None]
+diff --git a/tests/test_support/test_input_binding.py b/tests/test_support/test_input_binding.py
+new file mode 100644
+index 0000000..3de7009
+--- /dev/null
++++ b/tests/test_support/test_input_binding.py
+@@ -0,0 +1,106 @@
++from unittest.mock import MagicMock, call
++
++import pytest
++
++import support.input_binding as input_binding_module
++from support.input_binding import parse_binding, perform_binding, InputBinding, InvalidBindingError
++
++
++# ----- parsing -------------------------------------------------------------------
++
++@pytest.mark.parametrize("text, expected", [
++    ("1", InputBinding(key="1")),
++    ("F", InputBinding(key="f")),
++    ("ctrl+2", InputBinding(held_keys=("ctrl",), key="2")),
++    ("right_click", InputBinding(mouse_button="right")),
++    ("double_right_click", InputBinding(mouse_button="right", clicks=2)),
++    ("shift+right_click", InputBinding(held_keys=("shift",), mouse_button="right")),
++    ("alt+a+right_click", InputBinding(held_keys=("alt", "a"), mouse_button="right")),
++    ("Alt + A + Right Click", InputBinding(held_keys=("alt", "a"), mouse_button="right")),
++    ("control+double right click", InputBinding(held_keys=("ctrl",), mouse_button="right", clicks=2)),
++    ("rmb", InputBinding(mouse_button="right")),
++    ("left_click", InputBinding(mouse_button="left")),
++    ("middle_click", InputBinding(mouse_button="middle")),
++    ("right", InputBinding(key="right")),  # the ARROW key, not the mouse button
++    ("space", InputBinding(key="space")),
++])
++def test_parse_valid_bindings(text, expected):
++    assert parse_binding(text) == expected
++
++
++@pytest.mark.parametrize("text, message_part", [
++    ("", "empty"),
++    ("   ", "empty"),
++    ("ctrl+", "empty part"),
++    ("mouse", "unknown key 'mouse'"),
++    ("hyper+1", "unknown key 'hyper'"),
++    ("right_click+shift", "must come last"),
++    ("right_click+left_click", "only one mouse click"),
++    ("shift+shift", "repeats"),
++])
++def test_parse_invalid_bindings_explain_the_problem(text, message_part):
++    with pytest.raises(InvalidBindingError) as error:
++        parse_binding(text)
++    assert message_part in str(error.value)
++
++
++@pytest.mark.parametrize("text", ["1", "ctrl+2", "shift+right_click", "alt+a+double_right_click", "middle_click"])
++def test_text_form_round_trips(text):
++    assert str(parse_binding(text)) == text
++
++
++def test_describe_is_readable():
++    assert parse_binding("1").describe() == "press 1"
++    assert parse_binding("shift+right_click").describe() == "hold Shift, right-click"
++    assert parse_binding("alt+a+double_right_click").describe() == "hold Alt + A, double right-click"
++
++
++# ----- sending input -------------------------------------------------------------
++
++@pytest.fixture
++def mock_pydirectinput(monkeypatch):
++    mock = MagicMock()
++    monkeypatch.setattr(input_binding_module, "pydirectinput", mock)
++    monkeypatch.setattr(input_binding_module.time, "sleep", MagicMock())
++    return mock
++
++
++def test_key_binding_presses_and_releases_the_key(mock_pydirectinput):
++    perform_binding(parse_binding("1"))
++
++    assert mock_pydirectinput.mock_calls == [call.keyDown("1"), call.keyUp("1")]
++
++
++def test_combo_holds_keys_around_the_press_and_releases_in_reverse(mock_pydirectinput):
++    perform_binding(parse_binding("alt+a+right_click"), position=(10, 20), move_duration=0.1)
++
++    assert mock_pydirectinput.mock_calls == [
++        call.keyDown("alt"), call.keyDown("a"),
++        call.moveTo(10, 20, duration=0.1),
++        call.mouseDown(button="right"), call.mouseUp(button="right"),
++        call.keyUp("a"), call.keyUp("alt"),
++    ]
++
++
++def test_double_click_clicks_twice(mock_pydirectinput):
++    perform_binding(parse_binding("double_right_click"))
++
++    assert mock_pydirectinput.mock_calls == [
++        call.mouseDown(button="right"), call.mouseUp(button="right"),
++        call.mouseDown(button="right"), call.mouseUp(button="right"),
++    ]
++
++
++def test_click_without_position_does_not_move_the_mouse(mock_pydirectinput):
++    perform_binding(parse_binding("shift+right_click"))
++
++    mock_pydirectinput.moveTo.assert_not_called()
++
++
++def test_held_keys_are_released_even_if_the_click_fails(mock_pydirectinput):
++    mock_pydirectinput.mouseDown.side_effect = RuntimeError("boom")
++
++    with pytest.raises(RuntimeError):
++        perform_binding(parse_binding("ctrl+shift+right_click"))
++
++    assert mock_pydirectinput.keyUp.call_args_list == [call("shift"), call("ctrl")]
+diff --git a/tests/test_support/test_user_settings.py b/tests/test_support/test_user_settings.py
+new file mode 100644
+index 0000000..722b563
+--- /dev/null
++++ b/tests/test_support/test_user_settings.py
+@@ -0,0 +1,57 @@
++import json
++
++from support.constants import fishing_keybind, reel_click_modifier_key, reel_click_button
++from support.user_settings import UserSettings
++
++
++def test_defaults_match_the_original_behaviour():
++    settings = UserSettings()
++    assert settings.cast_binding == fishing_keybind
++    assert settings.reel_binding == f"{reel_click_modifier_key}+{reel_click_button}_click"
++    assert settings.move_mouse_to_bobber is True
++    assert settings.validation_errors() == {}
++
++
++def test_save_and_load_round_trip(tmp_path):
++    path = tmp_path / "user_settings.json"
++    original = UserSettings(cast_binding="ctrl+2", reel_binding="alt+a+double_right_click",
++                            move_mouse_to_bobber=False, loot_click_after_reel=False, park_mouse=False)
++
++    original.save(path)
++
++    assert UserSettings.load(path) == original
++
++
++def test_missing_file_gives_defaults(tmp_path):
++    assert UserSettings.load(tmp_path / "nope.json") == UserSettings()
++
++
++def test_corrupt_file_gives_defaults(tmp_path):
++    path = tmp_path / "user_settings.json"
++    path.write_text("{not json", encoding="utf-8")
++
++    assert UserSettings.load(path) == UserSettings()
++
++
++def test_bad_entries_fall_back_individually(tmp_path):
++    """One bad value must not throw away the others, and must never stop the bot from starting."""
++    path = tmp_path / "user_settings.json"
++    path.write_text(json.dumps({
++        "cast_binding": "mouse",            # invalid binding -> default
++        "reel_binding": "right_click",      # fine
++        "move_mouse_to_bobber": "yes",      # wrong type -> default
++        "park_mouse": False,                # fine
++        "something_else": 123,              # unknown -> ignored
++    }), encoding="utf-8")
++
++    settings = UserSettings.load(path)
++
++    assert settings.cast_binding == UserSettings().cast_binding
++    assert settings.reel_binding == "right_click"
++    assert settings.move_mouse_to_bobber is True
++    assert settings.park_mouse is False
++
++
++def test_validation_errors_name_the_field():
++    errors = UserSettings(cast_binding="", reel_binding="right_click+shift").validation_errors()
++    assert set(errors) == {"cast_binding", "reel_binding"}
