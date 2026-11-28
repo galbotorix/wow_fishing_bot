@@ -9,10 +9,11 @@ from core.ocr_recognition import OcrRecognition
 from core.screenshot_capture import ScreenshotCapture
 from support.app_logging import get_logger
 from support.window_utils import resolve_game_window
+from support.user_settings import UserSettings
 from support.constants import max_state_machine_iterations, splash_watch_timeout_seconds, \
     cast_animation_wait_seconds, max_bobber_search_attempts, bobber_search_retry_delay_seconds, \
     wait_time_between_screenshots, save_splash_watch_screenshots, loot_wait_seconds, \
-    loot_click_after_reel, loot_window_open_delay_seconds, start_delay_seconds, bobber_motion_check_delay_seconds, \
+    loot_window_open_delay_seconds, start_delay_seconds, bobber_motion_check_delay_seconds, \
     clear_screenshots_before_each_cast as default_clear_screenshots_before_each_cast, \
     wow_window_title_substring, gui_window_title
 
@@ -32,11 +33,16 @@ class FishingBot:
         through the same mechanism as the emergency-stop hotkey.
     """
 
-    def __init__(self):
+    def __init__(self, settings: Optional[UserSettings] = None):
+        """`settings`: the user's controls (buttons, mouse movement); loaded from user_settings.json if omitted."""
+        self.settings = settings if settings is not None else UserSettings.load()
+        logger.info("Controls -- cast: %s | reel in: %s | move mouse to bobber: %s | loot click: %s | park mouse: %s",
+                    self.settings.cast_binding, self.settings.reel_binding, self.settings.move_mouse_to_bobber,
+                    self.settings.loot_click_after_reel, self.settings.park_mouse)
         try:
             self.screenshot_capture = ScreenshotCapture()
             self.object_detection = ObjectDetection()
-            self.controls_interaction = ControlsInteraction()
+            self.controls_interaction = ControlsInteraction(self.settings)
             self.ocr_recognition = OcrRecognition()
             self.emergency_stop = EmergencyStop()
         except Exception:
@@ -229,7 +235,7 @@ class FishingBot:
                     # TODO: bag-full check once OCR is implemented.
                     assert bobber_position is not None
                     waited = 0.0
-                    if loot_click_after_reel:
+                    if self.settings.loot_click_after_reel:
                         # Loot window (if auto-loot failed) opens under the
                         # reel-in click; click the same spot to take the fish.
                         sleep(loot_window_open_delay_seconds)

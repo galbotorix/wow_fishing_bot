@@ -1,14 +1,17 @@
 import time
+from typing import Optional
 
 import pydirectinput
 
 from support.app_error_handling import handle_errors
 from support.app_logging import get_logger
-from support.constants import fishing_keybind, key_press_duration, mouse_move_duration, reel_click_button, \
-    reel_click_modifier_key, reel_modifier_press_delay, reel_click_hold_duration, reel_modifier_release_delay, \
-    reel_click_spray_offsets, reel_click_spray_delay, park_mouse_after_reel, park_mouse_position, \
+from support.constants import key_press_duration, mouse_move_duration, reel_click_button, \
+    reel_modifier_press_delay, reel_click_hold_duration, reel_modifier_release_delay, \
+    reel_click_spray_offsets, reel_click_spray_delay, park_mouse_position, \
     park_mouse_move_duration, wow_window_title_substring
 from support.window_utils import focus_game_window
+from support.input_binding import parse_binding, perform_binding, InputBinding
+from support.user_settings import UserSettings
 
 logger = get_logger(__name__)
 
@@ -27,76 +30,98 @@ class ControlsInteraction:
     interacting with this app's own GUI (e.g. on a second monitor).
     """
 
+    def __init__(self, settings: Optional[UserSettings] = None):
+        """
+        `settings` says which buttons cast / reel in and whether the mouse
+        moves (chosen in the GUI). Defaults: press 1, Shift+right-click on
+        the bobber.
+        """
+        self.settings = settings or UserSettings()
+        self.cast_binding: InputBinding = parse_binding(self.settings.cast_binding)
+        self.reel_binding: InputBinding = parse_binding(self.settings.reel_binding)
+        # Where the last reel-in click happened (the loot window opens there),
+        # or None if it was a key press / the cursor wasn't moved.
+        self.last_reel_click_position: Optional[tuple[int, int]] = None
+
+    @property
+    def leaves_mouse_alone(self) -> bool:
+        """
+        True when reeling in is a click "wherever the cursor is" (mouse
+        binding with move-to-bobber off). The bot then never moves the
+        cursor -- not even to park it -- since the user placed it over the
+        game on purpose, and a parked cursor could even be outside the game
+        window (e.g. on the laptop's own desktop when using RustDesk).
+        """
+        return self.reel_binding.is_mouse and not self.settings.move_mouse_to_bobber
+
     @handle_errors()
     def cast_fishing_line(self) -> None:
-        """Presses the configured fishing keybind to cast the line."""
+        """Sends the configured cast binding (default: press 1)."""
         focus_game_window(wow_window_title_substring)
-        logger.info("Casting fishing line (key=%s)", fishing_keybind)
-        pydirectinput.keyDown(fishing_keybind)
-        time.sleep(key_press_duration)
-        pydirectinput.keyUp(fishing_keybind)
+        logger.info("Casting fishing line (%s)", self.cast_binding.describe())
+        perform_binding(self.cast_binding, press_duration=key_press_duration,
+                        hold_delay=reel_modifier_press_delay, release_delay=reel_modifier_release_delay)
 
     @handle_errors()
     def reel_in_bobber(self, bobber_position: tuple[int, int]) -> None:
         """
-        Shift+right-clicks `bobber_position` (absolute screen
-        coordinates) -- WoW's auto-loot click, which reels in the catch
-        and loots it in a single action.
+        Sends the configured reel-in binding (default: Shift+right-click
+        on the bobber -- WoW's auto-loot click, which reels in and loots
+        in one action).
 
-        WoW's clickable hitbox for the fishing bobber is notoriously
-        tiny, while `bobber_position` is only the center of a visual
-        template match and can be a few pixels off from the real
-        interactable point. Instead of a single click, this tries
-        several nearby points in a small cross/grid pattern
-        (`reel_click_spray_offsets`) around the detected position --
-        any click that misses just lands harmlessly on water, but this
-        greatly increases the odds that at least one click actually
-        lands on the bobber.
-
-        The modifier key is held for a short delay before, during, and
-        after each click (instead of an instant click()) because some
-        games poll modifier key state and can otherwise miss a
-        just-pressed Shift.
+        For a mouse binding with "move mouse to bobber" on, the cursor is
+        moved onto `bobber_position` first (and, if configured, a few
+        nearby points via `reel_click_spray_offsets`). With it off -- e.g.
+        an addon that reels in on a click anywhere -- the click happens
+        wherever the cursor is. A key binding is just pressed.
 
         The mouse is deliberately NOT moved away afterwards: the loot
         window opens right under the click point, and loot_at() clicks
-        that same spot to pick the fish up if auto-loot didn't. Call
-        park_mouse() once looting is done.
+        that same spot. Call park_mouse() once looting is done.
         """
         focus_game_window(wow_window_title_substring)
-        x, y = bobber_position
-        logger.info("Reeling in (and auto-looting) bobber at (%d, %d), trying %d nearby click points",
-                    x, y, len(reel_click_spray_offsets))
+        binding = self.reel_binding
+        timing = dict(move_duration=mouse_move_duration, press_duration=reel_click_hold_duration,
+                      hold_delay=reel_modifier_press_delay, release_delay=reel_modifier_release_delay)
 
-        pydirectinput.keyDown(reel_click_modifier_key)
-        try:
+        if binding.is_mouse and self.settings.move_mouse_to_bobber:
+            x, y = bobber_position
+            logger.info("Reeling in at the bobber (%d, %d): %s", x, y, binding.describe())
             for offset_index, (dx, dy) in enumerate(reel_click_spray_offsets):
-                target_x, target_y = x + dx, y + dy
-                pydirectinput.moveTo(target_x, target_y, duration=mouse_move_duration)
-                time.sleep(reel_modifier_press_delay)
-                pydirectinput.mouseDown(button=reel_click_button)
-                time.sleep(reel_click_hold_duration)
-                pydirectinput.mouseUp(button=reel_click_button)
-                time.sleep(reel_modifier_release_delay)
-
+                perform_binding(binding, position=(x + dx, y + dy), **timing)
                 if offset_index < len(reel_click_spray_offsets) - 1:
                     time.sleep(reel_click_spray_delay)
-        finally:
-            pydirectinput.keyUp(reel_click_modifier_key)
+            self.last_reel_click_position = (x, y)
+        else:
+            where = "where the cursor is" if binding.is_mouse else "key"
+            logger.info("Reeling in (%s): %s", where, binding.describe())
+            perform_binding(binding, **timing)
+            self.last_reel_click_position = None
 
     @handle_errors()
     def loot_at(self, position: tuple[int, int]) -> None:
         """
-        Plain right-click (no Shift) at `position` -- the spot the reel-in
-        click used. The loot window opens right under that spot with the
-        catch in its first slot, so this picks the fish up whenever
-        auto-loot didn't. If auto-loot already took it, the click just
-        lands on water and does nothing.
+        Plain right-click (no modifier) where the reel-in click happened.
+        The loot window opens right under that spot with the catch in its
+        first slot, so this picks the fish up whenever auto-loot didn't.
+        If auto-loot already took it, the click just lands on water.
+
+        If the reel-in click didn't move the mouse (click-anywhere addon),
+        the loot window opens under the cursor wherever it is, so the click
+        happens there without moving. Skipped when reeling in is a key:
+        the cursor may be parked in a screen corner, possibly outside the
+        game window.
         """
+        if not self.reel_binding.is_mouse:
+            logger.info("Reel-in is a key, so no loot click (it only applies to a mouse reel-in).")
+            return
         focus_game_window(wow_window_title_substring)
-        x, y = position
-        logger.info("Clicking the loot slot under (%d, %d) in case the loot window stayed open.", x, y)
-        pydirectinput.moveTo(x, y, duration=mouse_move_duration)
+        if not self.leaves_mouse_alone:
+            x, y = position
+            logger.info("Clicking the loot slot under (%d, %d) in case the loot window stayed open.", x, y)
+            pydirectinput.moveTo(x, y, duration=mouse_move_duration)
+        else:
+            logger.info("Clicking the loot slot under the cursor in case the loot window stayed open.")
         pydirectinput.mouseDown(button=reel_click_button)
         time.sleep(reel_click_hold_duration)
         pydirectinput.mouseUp(button=reel_click_button)
@@ -104,11 +129,13 @@ class ControlsInteraction:
     @handle_errors()
     def park_mouse(self) -> None:
         """
-        Moves the cursor out of the way (see `park_mouse_after_reel` /
-        `park_mouse_position`) once the catch is looted, so it doesn't sit
-        over the water -- or over where the next loot window will open.
+        Moves the cursor out of the way (to `park_mouse_position`) before a
+        cast and once the catch is looted, so it doesn't sit over the
+        bobber, the addon's cog, or where the next loot window opens.
+        Skipped when the "park mouse" setting is off, and when reeling in
+        is a click wherever the cursor is (see leaves_mouse_alone).
         """
-        if park_mouse_after_reel:
+        if self.settings.park_mouse and not self.leaves_mouse_alone:
             park_x, park_y = park_mouse_position
             logger.info("Parking mouse at (%d, %d) after looting.", park_x, park_y)
             pydirectinput.moveTo(park_x, park_y, duration=park_mouse_move_duration)

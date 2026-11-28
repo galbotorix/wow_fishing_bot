@@ -310,7 +310,7 @@ wow_window_title_substring = "World of Warcraft"  # used to find & focus the gam
 
 #region GUI Constants
 gui_window_title = "WoW Fishing Bot"
-gui_window_size = "560x660"
+gui_window_size = "580x900"
 gui_poll_interval_ms = 150  # how often the GUI polls the background bot thread's log/state queue
 gui_step_color_active = "#2e7d32"  # green background for the currently active step
 gui_step_color_stopped = "#b71c1c"  # red background for the STOPPED step when reached

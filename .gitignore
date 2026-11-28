@@ -17,5 +17,8 @@ __pycache__/
 # IDE
 .idea/
 
+# Controls chosen in the GUI (per machine)
+/user_settings.json
+
 # Environment variables
 .env

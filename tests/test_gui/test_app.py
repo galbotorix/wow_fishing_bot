@@ -15,7 +15,8 @@ class FakeFishingBot:
 
     instances = []
 
-    def __init__(self):
+    def __init__(self, settings=None):
+        self.settings = settings
         self.request_stop_called = False
         self.shutdown_called = False
         self.run_called_with_callback = None
@@ -52,11 +53,17 @@ def root():
 
 
 @pytest.fixture
-def app(root):
+def settings_path(tmp_path):
+    """A throwaway settings file, so tests never read or overwrite the real user_settings.json."""
+    return tmp_path / "user_settings.json"
+
+
+@pytest.fixture
+def app(root, settings_path):
     root_logger = logging.getLogger()
     handlers_before = list(root_logger.handlers)
 
-    application = FishingBotApp(root)
+    application = FishingBotApp(root, settings_path=settings_path)
 
     yield application
 
@@ -324,3 +331,131 @@ def test_on_close_does_not_raise_when_bot_never_started(app):
     app.bot_thread = None
 
     app._on_close()  # should not raise
+
+
+
+# ----- Controls section ----------------------------------------------------------
+
+import json
+from gui.binding_recorder import BindingRecorder, tk_event_to_key, combine
+from support.user_settings import UserSettings
+
+
+def test_controls_show_saved_settings(root, settings_path):
+    UserSettings(cast_binding="ctrl+2", reel_binding="right_click", move_mouse_to_bobber=False).save(settings_path)
+
+    application = FishingBotApp(root, settings_path=settings_path)
+
+    assert application.cast_binding_var.get() == "ctrl+2"
+    assert application.reel_binding_var.get() == "right_click"
+    assert application.move_mouse_var.get() is False
+
+
+def test_invalid_binding_disables_start_and_explains(app):
+    app.cast_binding_var.set("mouse")
+
+    assert str(app.start_button["state"]) == "disabled"
+    assert "unknown key 'mouse'" in app.controls_summary_label["text"]
+
+    app.cast_binding_var.set("2")
+
+    assert str(app.start_button["state"]) == "normal"
+    assert "press 2" in app.controls_summary_label["text"]
+
+
+def test_options_that_do_not_apply_are_greyed_out(app):
+    app.reel_binding_var.set("f")   # key reel-in: no mouse options
+    assert app.move_mouse_checkbox.instate(["disabled"])
+    assert app.loot_click_checkbox.instate(["disabled"])
+    assert not app.park_mouse_checkbox.instate(["disabled"])
+
+    app.reel_binding_var.set("right_click")
+    app.move_mouse_var.set(False)   # click wherever the cursor is: the bot never moves the mouse
+    assert not app.move_mouse_checkbox.instate(["disabled"])
+    assert app.park_mouse_checkbox.instate(["disabled"])
+    assert "wherever the cursor is" in app.controls_summary_label["text"]
+
+
+def test_start_saves_controls_and_passes_them_to_the_bot(app, monkeypatch, settings_path):
+    monkeypatch.setattr(gui_app_module, "FishingBot", FakeFishingBot)
+    app.cast_binding_var.set("ctrl+2")
+    app.reel_binding_var.set("alt+a+double_right_click")
+    app.move_mouse_var.set(False)
+
+    app._on_start_clicked()
+    run_mainloop_briefly(app)
+
+    saved = json.loads(settings_path.read_text())
+    assert saved["cast_binding"] == "ctrl+2"
+    assert saved["reel_binding"] == "alt+a+double_right_click"
+    assert saved["move_mouse_to_bobber"] is False
+    assert FakeFishingBot.instances[0].settings.reel_binding == "alt+a+double_right_click"
+
+
+def test_start_with_invalid_controls_does_nothing(app, monkeypatch, settings_path):
+    monkeypatch.setattr(gui_app_module, "FishingBot", FakeFishingBot)
+    app.reel_binding_var.set("right_click+shift")
+
+    app._on_start_clicked()
+
+    assert FakeFishingBot.instances == []
+    assert not settings_path.exists()
+
+
+# ----- Record... dialog ------------------------------------------------------------
+
+class FakeEvent:
+    def __init__(self, keysym="", char="", num=None):
+        self.keysym, self.char, self.num = keysym, char, num
+
+
+@pytest.mark.parametrize("keysym, char, expected", [
+    ("1", "1", "1"), ("a", "a", "a"), ("A", "A", "a"), ("Shift_L", "", "shift"), ("Control_R", "", "ctrl"),
+    ("Alt_L", "", "alt"), ("F5", "", "f5"), ("space", " ", "space"), ("Return", "\r", "enter"),
+    ("minus", "-", "-"), ("Left", "", "left"), ("KP_1", "1", None), ("KP_Enter", "", None),
+])
+def test_tk_keys_map_to_bot_key_names(keysym, char, expected):
+    assert tk_event_to_key(keysym, char) == expected
+
+
+def test_combine_puts_modifiers_first():
+    assert combine(["a", "alt"], "right") == "alt+a+right_click"
+    assert combine(["2", "ctrl"]) == "ctrl+2"
+    assert combine([], "right", clicks=2) == "double_right_click"
+
+
+def record(root, events):
+    results = []
+    recorder = BindingRecorder(root, "test", results.append)
+    for kind, event in events:
+        getattr(recorder, kind)(event)
+    return recorder, results
+
+
+def test_record_single_key(root):
+    _, results = record(root, [("on_key_press", FakeEvent("1", "1")), ("on_key_release", FakeEvent("1", "1"))])
+    assert results == ["1"]
+
+
+def test_record_key_combo(root):
+    _, results = record(root, [("on_key_press", FakeEvent("Control_L")), ("on_key_press", FakeEvent("2", "2")),
+                               ("on_key_release", FakeEvent("2", "2"))])
+    assert results == ["ctrl+2"]
+
+
+def test_record_keys_plus_click_waits_for_possible_double_click(root):
+    recorder, results = record(root, [("on_key_press", FakeEvent("Alt_L")), ("on_key_press", FakeEvent("a", "a")),
+                                      ("on_button_press", FakeEvent(num=3))])
+    assert results == []          # still waiting to see if a second click comes
+    recorder._finish_single_click()
+    assert results == ["alt+a+right_click"]
+
+
+def test_record_double_click(root):
+    _, results = record(root, [("on_button_press", FakeEvent(num=3)), ("on_button_press", FakeEvent(num=3))])
+    assert results == ["double_right_click"]
+
+
+def test_record_escape_cancels(root):
+    _, results = record(root, [("on_key_press", FakeEvent("Escape"))])
+    assert results == [None]

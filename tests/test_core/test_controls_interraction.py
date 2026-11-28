@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, call
 import pytest
 
 import core.controls_interaction as controls_interaction_module
+import support.input_binding as input_binding_module
 from support.constants import fishing_keybind, key_press_duration, mouse_move_duration, \
     reel_click_button, reel_click_modifier_key, reel_modifier_press_delay, reel_click_hold_duration, \
     reel_modifier_release_delay, reel_click_spray_offsets, reel_click_spray_delay, park_mouse_position, \
@@ -17,6 +18,7 @@ def mock_pydirectinput(monkeypatch):
     """
     mock = MagicMock()
     monkeypatch.setattr(controls_interaction_module, "pydirectinput", mock)
+    monkeypatch.setattr(input_binding_module, "pydirectinput", mock)  # bindings send input from there
     return mock
 
 
@@ -196,3 +198,83 @@ def test_cast_fishing_line_propagates_errors_via_handle_errors(objects, mock_pyd
 
     with pytest.raises(OSError):
         controls_interaction.cast_fishing_line()
+
+
+# ----- Custom controls (chosen in the GUI) -----------------------------------------
+
+from core.controls_interaction import ControlsInteraction
+from support.user_settings import UserSettings
+
+
+def make(**settings):
+    return ControlsInteraction(UserSettings(**settings))
+
+
+def test_custom_cast_combo(mock_pydirectinput):
+    make(cast_binding="ctrl+2").cast_fishing_line()
+
+    assert mock_pydirectinput.mock_calls == [call.keyDown("ctrl"), call.keyDown("2"), call.keyUp("2"),
+                                             call.keyUp("ctrl")]
+
+
+def test_custom_cast_can_be_a_click(mock_pydirectinput):
+    make(cast_binding="middle_click").cast_fishing_line()
+
+    mock_pydirectinput.mouseDown.assert_called_once_with(button="middle")
+    mock_pydirectinput.moveTo.assert_not_called()  # casting never moves the mouse
+
+
+def test_reel_combo_moves_to_bobber_when_enabled(mock_pydirectinput, monkeypatch):
+    monkeypatch.setattr(controls_interaction_module, "reel_click_spray_offsets", [(0, 0)])
+    make(reel_binding="alt+a+double_right_click", move_mouse_to_bobber=True).reel_in_bobber((300, 400))
+
+    assert mock_pydirectinput.mock_calls == [
+        call.keyDown("alt"), call.keyDown("a"),
+        call.moveTo(300, 400, duration=mouse_move_duration),
+        call.mouseDown(button="right"), call.mouseUp(button="right"),
+        call.mouseDown(button="right"), call.mouseUp(button="right"),
+        call.keyUp("a"), call.keyUp("alt"),
+    ]
+
+
+def test_reel_click_wherever_the_cursor_is_never_moves_the_mouse(mock_pydirectinput):
+    """Click-anywhere addon: reel, loot and parking must all leave the cursor where the user put it."""
+    controls = make(reel_binding="right_click", move_mouse_to_bobber=False, park_mouse=True)
+
+    controls.park_mouse()
+    controls.reel_in_bobber((300, 400))
+    controls.loot_at((300, 400))
+    controls.park_mouse()
+
+    mock_pydirectinput.moveTo.assert_not_called()
+    assert mock_pydirectinput.mouseDown.call_count == 2  # reel click + loot click, both in place
+
+
+def test_reel_with_a_key(mock_pydirectinput):
+    controls = make(reel_binding="f")
+
+    controls.reel_in_bobber((300, 400))
+    controls.loot_at((300, 400))   # no loot click for a key reel-in
+
+    assert mock_pydirectinput.mock_calls == [call.keyDown("f"), call.keyUp("f")]
+
+
+def test_park_mouse_can_be_turned_off(mock_pydirectinput):
+    make(park_mouse=False).park_mouse()
+
+    mock_pydirectinput.moveTo.assert_not_called()
+
+
+def test_default_controls_unchanged(mock_pydirectinput, monkeypatch):
+    """No settings = the original behaviour: press 1; Shift+right-click on the bobber."""
+    monkeypatch.setattr(controls_interaction_module, "reel_click_spray_offsets", [(0, 0)])
+    controls = ControlsInteraction()
+
+    controls.cast_fishing_line()
+    controls.reel_in_bobber((5, 6))
+
+    assert mock_pydirectinput.mock_calls == [
+        call.keyDown("1"), call.keyUp("1"),
+        call.keyDown("shift"), call.moveTo(5, 6, duration=mouse_move_duration),
+        call.mouseDown(button="right"), call.mouseUp(button="right"), call.keyUp("shift"),
+    ]

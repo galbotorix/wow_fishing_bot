@@ -35,6 +35,8 @@ def mocks(monkeypatch):
     monkeypatch.setattr(fishing_bot_module, "ControlsInteraction", MagicMock(return_value=controls_interaction))
     monkeypatch.setattr(fishing_bot_module, "OcrRecognition", MagicMock(return_value=ocr_recognition))
     monkeypatch.setattr(fishing_bot_module, "EmergencyStop", MagicMock(return_value=emergency_stop))
+    # Never read the real user_settings.json in tests: use the defaults.
+    monkeypatch.setattr(fishing_bot_module.UserSettings, "load", classmethod(lambda cls, path=None: cls()))
     resolve_game_window = MagicMock(return_value=None)
     monkeypatch.setattr(fishing_bot_module, "resolve_game_window", resolve_game_window)
 
@@ -425,3 +427,26 @@ def test_parks_mouse_before_every_cast(mocks):
     FishingBot().run()
 
     assert order[:2] == ["park", "cast"]
+
+
+def test_loot_click_can_be_turned_off_in_settings(mocks, mock_sleep):
+    from support.user_settings import UserSettings
+
+    mocks["object_detection"].find_bobber.return_value = (10, 20)
+    mocks["object_detection"].detect_splash.return_value = True
+    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * (start_delay_seconds + 7) + [True] * 100
+
+    FishingBot(settings=UserSettings(loot_click_after_reel=False)).run()
+
+    mocks["controls_interaction"].reel_in_bobber.assert_called_once()
+    mocks["controls_interaction"].loot_at.assert_not_called()
+
+
+def test_settings_are_handed_to_the_controls(mocks, monkeypatch):
+    from support.user_settings import UserSettings
+    import core.fishing_bot as fishing_bot_module
+
+    settings = UserSettings(cast_binding="ctrl+2")
+    FishingBot(settings=settings)
+
+    fishing_bot_module.ControlsInteraction.assert_called_with(settings)
