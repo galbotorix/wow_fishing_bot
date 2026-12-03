@@ -43,15 +43,17 @@ IDLE → CASTING → WAITING_FOR_BOBBER → WATCHING_FOR_SPLASH → REELING → 
    weak. Retries up to `max_bobber_search_attempts` times (with a short delay
    between attempts) before giving up on this cast and **recasting** (this can
    happen normally — missed cast, bobber briefly obscured, etc.).
-4. **WATCHING_FOR_SPLASH** — once the bobber's position is known, this is the
-   background polling loop: a screenshot is taken and analyzed for a splash
-   (a brightness/pixel-density heuristic near the bobber) **every
-   `wait_time_between_screenshots` seconds (0.2s by default)**. This repeats
-   until **`splash_watch_timeout_seconds` (default 30) of real wall-clock time**
-   has elapsed, matching WoW Forever's maximum bite wait time (a fixed attempt
-   count was tried first but proved unreliable, since real screenshot capture
-   overhead pushes the actual per-attempt cadence well above the nominal
-   sleep interval).
+4. **WATCHING_FOR_SPLASH** — once the bobber's position is known, the bot
+   watches it **live**: it grabs only a small box around the bobber from one
+   reused capture session, in memory, about **`splash_watch_fps` (30) times a
+   second**, and runs the motion bite detector on every frame. Each frame is
+   compared with the frame from ~`splash_motion_compare_interval_seconds`
+   (0.1s) before it, the spacing the bite thresholds were tuned on. The log
+   gets one summary line per second instead of one line per frame. Set
+   `live_splash_watch = False` to go back to full-screen checks every
+   `wait_time_between_screenshots`. The watch lasts at most
+   **`splash_watch_timeout_seconds` (default 30) of real wall-clock time**,
+   matching WoW Forever's maximum bite wait time.
    - **Splash detected** → go to REELING.
    - **No splash within the watch window** → this is normal (the fish just
      hasn't bitten yet), so the bot **recasts**: it goes back to IDLE and
@@ -68,8 +70,17 @@ press **Stop**, close the GUI window, or press the emergency-stop hotkey
 
 - **Stop button / `Esc` hotkey / closing the window** all go through the same
   `request_stop()` mechanism, which is checked at the top of every loop
-  iteration — the bot halts within at most one iteration (at most ~0.2s if
-  it's mid-splash-watch).
+  iteration — the bot halts within at most one iteration (one ~0.03s frame
+  if it's mid-splash-watch).
+- Few screenshots are saved now: bobber-search frames stay in memory, except
+  the last frame of a cast where no bobber was found
+  (`bobber_not_found_*.png`). After each detected bite, the last
+  `bite_clip_seconds` of the live watch area are saved as
+  `clip_*_bite.npz` (same format as `tests/fixtures/real_*_sequence.npz`, so
+  it can be replayed for tuning). Only the newest `max_saved_bite_clips` are
+  kept. Switches: `save_bobber_search_screenshots`,
+  `save_screenshot_when_bobber_not_found`, `save_bite_clips`,
+  `save_no_bite_clips`.
 - On shutdown, the bot unregisters the global emergency-stop hotkey. Saved
   screenshots are **never deleted automatically** — they're the primary
   debugging aid for figuring out why detection failed, and auto-deleting them

@@ -735,3 +735,84 @@ def test_uses_usual_offset_when_bobber_image_is_unclear_below_cog(objects):
     (cog_x, cog_y), scale = object_detection.find_bobber_marker(frame)
     assert position == (cog_x + round(bobber_offset_from_marker[0] * scale),
                         cog_y + round(bobber_offset_from_marker[1] * scale))
+
+
+# --- Live splash watch: frames far closer together than the tuning spacing ---
+
+def load_sequence_with_times(name):
+    """Like load_sequence(), but each frame carries its real capture time."""
+    data = np.load(FIXTURES_DIR / name)
+    origin = tuple(int(v) for v in data["origin"])
+    return [ScreenshotFrame(image=cv2.cvtColor(g, cv2.COLOR_GRAY2BGR), timestamp=float(t), origin=origin)
+            for g, t in zip(data["frames"], data["times"])]
+
+
+def as_live_frames(frames, repeats=3):
+    """
+    Simulates a 30fps live watch from a 10fps capture: each real frame is
+    shown `repeats` times, ~0.033s apart (like a game frame held between
+    grabs). Comparisons must still come out as at 10fps.
+    """
+    live = []
+    for frame in frames:
+        for k in range(repeats):
+            live.append(ScreenshotFrame(image=frame.image, timestamp=frame.timestamp + k * 0.1 / repeats,
+                                        origin=frame.origin))
+    return live
+
+
+@pytest.mark.parametrize("name, position, height, bite_window", [
+    ("real_far_bite_sequence.npz", (1072, 153), 45, (31.25, 31.9)),
+    ("real_rustdesk_bite_sequence.npz", (832, 700), 57, (29.05, 29.6)),
+])
+def test_live_watch_catches_real_bites_at_30fps(objects, name, position, height, bite_window):
+    object_detection = objects['object_detection']
+    object_detection.reset_splash_watch()
+    object_detection.last_bobber_height = height
+
+    detected_at = None
+    for frame in as_live_frames(load_sequence_with_times(name)):
+        if object_detection.detect_splash(frame, position, mode="motion", compare_interval=0.1):
+            detected_at = frame.timestamp
+            break
+
+    assert detected_at is not None, "missed the bite"
+    assert bite_window[0] <= detected_at <= bite_window[1], f"detected at {detected_at:.2f}s"
+
+
+@pytest.mark.parametrize("name, position, height", [
+    ("real_drift_no_bite_sequence.npz", (869, 220), 62),
+    ("real_rustdesk_no_bite_sequence.npz", (926, 701), 51),
+])
+def test_live_watch_has_no_false_bites_at_30fps(objects, name, position, height):
+    object_detection = objects['object_detection']
+    object_detection.reset_splash_watch()
+    object_detection.last_bobber_height = height
+
+    results = [object_detection.detect_splash(frame, position, mode="motion", compare_interval=0.1)
+               for frame in as_live_frames(load_sequence_with_times(name))]
+
+    assert not any(results)
+
+
+def test_live_watch_learns_baseline_over_the_same_time_as_before(objects):
+    """At 30fps the baseline must still take ~4 x 0.1s to learn, not 4 frames."""
+    object_detection = objects['object_detection']
+    object_detection.reset_splash_watch()
+    object_detection.last_bobber_height = 57
+    frames = as_live_frames(load_sequence_with_times("real_rustdesk_no_bite_sequence.npz"))
+
+    for frame in frames[:9]:  # 0.3s of live frames
+        object_detection.detect_splash(frame, (926, 701), mode="motion", compare_interval=0.1)
+
+    assert object_detection.last_motion_check["learning"] is True
+    assert len(object_detection._motion_baseline_diffs) <= 3
+
+
+def test_splash_watch_radius_covers_the_watch_area_plus_margin(objects):
+    object_detection = objects['object_detection']
+    object_detection.reset_splash_watch()
+    object_detection.last_bobber_height = 57
+    from support.constants import live_capture_margin, splash_region_radius
+    expected = max(object_detection.motion_radius_for_bobber_height(57), splash_region_radius) + live_capture_margin
+    assert object_detection.splash_watch_radius() == expected

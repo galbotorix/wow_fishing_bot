@@ -18,7 +18,35 @@ screenshot_area = {
     "width": 250,
     "height": 250,
 }
-wait_time_between_screenshots = 0.05  # delay between consecutive splash-watch screenshots (keeps checks ~0.1-0.15s apart)
+wait_time_between_screenshots = 0.05  # delay between splash-watch screenshots; only used when live_splash_watch is off
+# Live splash watch: once the bobber is found, grab only a small box around
+# it from one long-lived capture session (no new session, no full-screen
+# grab, no PNG per frame) and check it up to splash_watch_fps times a
+# second. A grab that small costs ~1-2ms, so the bite is seen within one
+# frame instead of within the old ~0.1-0.15s check gap.
+live_splash_watch = True
+splash_watch_fps = 30
+live_capture_margin = 16  # extra pixels grabbed around the watch area, so detection never hits the box edge
+# The motion thresholds were tuned on frames 0.1-0.2s apart. At 30fps two
+# consecutive frames are only 0.033s apart and differ far less, so each
+# live frame is compared with the frame from ~this long ago instead. That
+# keeps the tuned thresholds valid while still checking every frame.
+splash_motion_compare_interval_seconds = 0.1
+splash_watch_progress_log_seconds = 1.0  # one summary log line per this many seconds while watching (not per frame)
+# Bobber search screenshots: the full-screen frames used to find the bobber
+# are kept in memory only. Saving a PNG of every attempt is off; just the
+# last frame of a cast where the bobber was never found is saved, since
+# that's the one worth looking at.
+save_bobber_search_screenshots = False
+save_screenshot_when_bobber_not_found = True
+# Bite clips: instead of screenshots, keep the last few seconds of the
+# live watch area in memory and, when a bite is detected, save them as one
+# small .npz (same format as tests/fixtures/real_*_sequence.npz: frames,
+# times, origin) -- ready to replay for tuning without recording a video.
+save_bite_clips = True
+save_no_bite_clips = False  # also save a clip when a cast times out with no bite (to check for missed bites)
+bite_clip_seconds = 4.0  # how much of the watch to keep before the bite
+max_saved_bite_clips = 20  # oldest clips are deleted beyond this
 # Saving a full-screen PNG on every splash-watch check was most of the cost
 # of each check, stretching the real gap between checks to ~0.5s -- long
 # enough to sometimes step right over a bite (the visible splash only lasts

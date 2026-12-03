@@ -1,3 +1,4 @@
+from collections import deque
 from pathlib import Path
 from typing import Optional
 
@@ -24,7 +25,7 @@ from support.constants import assets_dir_name, templates_dir_name, bobber_templa
     splash_motion_min_changed_ratio, splash_motion_background_min_diff, \
     splash_motion_background_min_changed_ratio, splash_motion_background_history, \
     splash_motion_radius_per_bobber_height, splash_motion_min_radius, splash_motion_max_radius, \
-    splash_motion_use_calm_check
+    splash_motion_use_calm_check, live_capture_margin
 
 logger = get_logger(__name__)
 
@@ -71,6 +72,14 @@ class ObjectDetection:
         self._motion_baseline_diffs: list[float] = []
         self._calm_regions: list[np.ndarray] = []
         self._motion_radius: Optional[int] = None
+        # Live mode (frames much closer together than the tuning spacing):
+        # recent (timestamp, region) pairs to pick a comparison frame from,
+        # and when the baseline / calm picture last learned from a frame.
+        self._motion_history: deque = deque()
+        self._last_learn_time: Optional[float] = None
+        # Numbers from the last motion check, for the bot's once-a-second
+        # summary log: mean_diff, required_diff, changed_ratio, learning.
+        self.last_motion_check: Optional[dict] = None
 
     @staticmethod
     def __load_template_gray(template_path: Path) -> Optional[np.ndarray]:
@@ -537,10 +546,21 @@ class ObjectDetection:
         self._motion_baseline_diffs = []
         self._calm_regions = []
         self._motion_radius = None
+        self._motion_history = deque()
+        self._last_learn_time = None
+        self.last_motion_check = None
+
+    def splash_watch_radius(self) -> int:
+        """
+        Half-size of the box the live splash watch needs to grab around the
+        bobber: enough for both detectors' watch areas plus a margin.
+        """
+        motion_radius = self._motion_radius or self.motion_radius_for_bobber_height(self.last_bobber_height)
+        return max(motion_radius, splash_region_radius) + live_capture_margin
 
     @handle_errors()
     def detect_splash(self, frame: ScreenshotFrame, bobber_position: tuple[int, int],
-                      mode: Optional[str] = None) -> bool:
+                      mode: Optional[str] = None, compare_interval: Optional[float] = None) -> bool:
         """
         Detects a bite using the detector chosen by `splash_detection_mode`
         ("motion", "brightness" or "either"), or by `mode` if given.
@@ -548,16 +568,21 @@ class ObjectDetection:
         The motion detector needs to see consecutive frames from the same
         cast, so call this once per captured frame and call
         reset_splash_watch() before each new cast.
+
+        `compare_interval` (seconds) is for live watching, where frames come
+        faster than the motion thresholds were tuned for: see
+        detect_splash_by_motion().
         """
         mode = mode or splash_detection_mode
         if mode == "brightness":
-            return self.detect_splash_by_brightness(frame, bobber_position)
+            return self.detect_splash_by_brightness(frame, bobber_position, quiet=compare_interval is not None)
         if mode == "motion":
-            return self.detect_splash_by_motion(frame, bobber_position)
+            return self.detect_splash_by_motion(frame, bobber_position, compare_interval)
         if mode == "either":
             # Evaluate both so the motion detector always sees every frame.
-            by_motion = self.detect_splash_by_motion(frame, bobber_position)
-            by_brightness = self.detect_splash_by_brightness(frame, bobber_position)
+            by_motion = self.detect_splash_by_motion(frame, bobber_position, compare_interval)
+            by_brightness = self.detect_splash_by_brightness(frame, bobber_position,
+                                                             quiet=compare_interval is not None)
             return by_motion or by_brightness
         raise ValueError(f"Unknown splash_detection_mode: {mode!r} (use 'motion', 'brightness' or 'either')")
 
@@ -570,12 +595,13 @@ class ObjectDetection:
         return max(splash_motion_min_radius, min(splash_motion_max_radius, radius))
 
     @handle_errors()
-    def detect_splash_by_motion(self, frame: ScreenshotFrame, bobber_position: tuple[int, int]) -> bool:
+    def detect_splash_by_motion(self, frame: ScreenshotFrame, bobber_position: tuple[int, int],
+                                compare_interval: Optional[float] = None) -> bool:
         """
         Detects a bite as a sudden burst of movement around the bobber,
         regardless of what the splash animation looks like.
 
-        Each frame is compared with the previous one. The first
+        Each frame is compared with an earlier one. The first
         `splash_motion_baseline_frames` comparisons learn how much the
         water normally changes (ripples, bobber bobbing). After that, a
         frame counts as a bite when its change is both
@@ -583,7 +609,18 @@ class ObjectDetection:
           - above the absolute floors `splash_motion_min_diff` and
             `splash_motion_min_changed_ratio`,
         so tiny noise on perfectly still water can't trigger it.
+
+        Without `compare_interval` the earlier frame is simply the previous
+        one (the bot used to check every ~0.1-0.2s, which the thresholds
+        were tuned on). With it -- live watching, e.g. 30 frames a second --
+        every frame is compared with the frame from about `compare_interval`
+        seconds before it (by frame.timestamp), so the change measured is
+        the same as at the tuned spacing, just checked on every frame. The
+        learned baseline is also only updated once per `compare_interval`,
+        so it still covers the same stretch of time as before.
         """
+        live = bool(compare_interval)
+        log = logger.debug if live else logger.info  # live: ~30 checks/s, too many for the log
         if self._motion_radius is None:
             self._motion_radius = self.motion_radius_for_bobber_height(self.last_bobber_height)
         region_gray = self.__extract_region_gray(frame, bobber_position, self._motion_radius)
@@ -592,25 +629,49 @@ class ObjectDetection:
         # Light blur so compression noise / single-pixel shimmer doesn't count as motion.
         region_gray = cv2.GaussianBlur(region_gray, (5, 5), 0)
 
-        previous = self._previous_splash_region
-        self._previous_splash_region = region_gray
+        if live:
+            now = frame.timestamp
+            # Small tolerance so frames ~exactly compare_interval apart count (timer jitter).
+            min_age = compare_interval * 0.9
+            previous = None
+            for t, region in reversed(self._motion_history):
+                if now - t >= min_age:
+                    previous = region
+                    break
+            self._motion_history.append((now, region_gray))
+            # Keep only the newest frame that's already old enough, plus everything newer.
+            while len(self._motion_history) >= 2 and now - self._motion_history[1][0] >= min_age:
+                self._motion_history.popleft()
+            learn_now = self._last_learn_time is None or now - self._last_learn_time >= min_age
+        else:
+            previous = self._previous_splash_region
+            self._previous_splash_region = region_gray
+            now = None
+            learn_now = True
+
         if previous is None or previous.shape != region_gray.shape:
-            self._calm_regions = [region_gray]
-            logger.info("Motion splash check near %s: first frame, learning water motion (watch radius %dpx).",
-                        bobber_position, self._motion_radius)
+            if not live or not self._calm_regions:
+                self._calm_regions = [region_gray]
+                log("Motion splash check near %s: first frame, learning water motion (watch radius %dpx).",
+                    bobber_position, self._motion_radius)
+            self.last_motion_check = {"mean_diff": 0.0, "required_diff": 0.0, "changed_ratio": 0.0,
+                                      "learning": True}
             return False
 
-        # Check 1: sudden change since the previous screenshot.
+        # Check 1: sudden change since the earlier frame.
         abs_diff = cv2.absdiff(region_gray, previous)
         mean_diff = float(abs_diff.mean())
         changed_ratio = float(np.count_nonzero(abs_diff > splash_motion_pixel_threshold)) / abs_diff.size
 
         if len(self._motion_baseline_diffs) < splash_motion_baseline_frames:
-            self._motion_baseline_diffs.append(mean_diff)
-            self._calm_regions.append(region_gray)
-            logger.info("Motion splash check near %s: learning water motion (%d/%d), diff=%.2f",
-                        bobber_position, len(self._motion_baseline_diffs), splash_motion_baseline_frames,
-                        mean_diff)
+            if learn_now:
+                self._motion_baseline_diffs.append(mean_diff)
+                self._calm_regions.append(region_gray)
+                self._last_learn_time = now
+                log("Motion splash check near %s: learning water motion (%d/%d), diff=%.2f",
+                    bobber_position, len(self._motion_baseline_diffs), splash_motion_baseline_frames, mean_diff)
+            self.last_motion_check = {"mean_diff": mean_diff, "required_diff": 0.0, "changed_ratio": changed_ratio,
+                                      "learning": True}
             return False
 
         baseline = float(np.median(self._motion_baseline_diffs))
@@ -627,22 +688,27 @@ class ObjectDetection:
             bg_ratio >= splash_motion_background_min_changed_ratio
 
         is_splash = spike or disturbed
-        logger.info("Motion splash check near %s: frame-diff=%.2f (need %.2f) changed=%.3f (need %.3f) | "
-                    "vs-calm=%.2f (need %.2f) changed=%.3f (need %.3f) -> %s",
-                    bobber_position, mean_diff, required_diff, changed_ratio, splash_motion_min_changed_ratio,
-                    bg_mean, splash_motion_background_min_diff, bg_ratio,
-                    splash_motion_background_min_changed_ratio, "SPLASH" if is_splash else "no splash")
+        self.last_motion_check = {"mean_diff": mean_diff, "required_diff": required_diff,
+                                  "changed_ratio": changed_ratio, "learning": False}
+        (logger.info if is_splash else log)(
+            "Motion splash check near %s: frame-diff=%.2f (need %.2f) changed=%.3f (need %.3f) | "
+            "vs-calm=%.2f (need %.2f) changed=%.3f (need %.3f) -> %s",
+            bobber_position, mean_diff, required_diff, changed_ratio, splash_motion_min_changed_ratio,
+            bg_mean, splash_motion_background_min_diff, bg_ratio,
+            splash_motion_background_min_changed_ratio, "SPLASH" if is_splash else "no splash")
 
-        if not is_splash:
+        if not is_splash and learn_now:
             # Keep both references current (lighting, slow drift) with rolling windows.
             self._motion_baseline_diffs.append(mean_diff)
             self._motion_baseline_diffs = self._motion_baseline_diffs[-max(splash_motion_baseline_frames, 8):]
             self._calm_regions.append(region_gray)
             self._calm_regions = self._calm_regions[-splash_motion_background_history:]
+            self._last_learn_time = now
         return is_splash
 
     @handle_errors()
-    def detect_splash_by_brightness(self, frame: ScreenshotFrame, bobber_position: tuple[int, int]) -> bool:
+    def detect_splash_by_brightness(self, frame: ScreenshotFrame, bobber_position: tuple[int, int],
+                                    quiet: bool = False) -> bool:
         """
         Detects a splash via a bright-pixel-ratio heuristic in a small
         region around `bobber_position` (absolute screen coordinates).
@@ -662,7 +728,7 @@ class ObjectDetection:
         bright_ratio = bright_pixel_count / region_gray.size if region_gray.size else 0.0
 
         is_splash = bright_ratio >= splash_pixel_ratio_threshold
-        logger.info("Splash check near %s: bright_ratio=%.4f, threshold=%.4f -> %s",
+        (logger.debug if quiet and not is_splash else logger.info)("Splash check near %s: bright_ratio=%.4f, threshold=%.4f -> %s",
                     bobber_position, bright_ratio, splash_pixel_ratio_threshold,
                     "SPLASH" if is_splash else "no splash")
         return is_splash

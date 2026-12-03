@@ -1,4 +1,4 @@
-from time import monotonic, sleep
+from time import monotonic, perf_counter, sleep
 from typing import Callable, Optional
 
 from core.controls_interaction import ControlsInteraction
@@ -15,7 +15,9 @@ from support.constants import max_state_machine_iterations, splash_watch_timeout
     wait_time_between_screenshots, save_splash_watch_screenshots, loot_wait_seconds, \
     loot_window_open_delay_seconds, start_delay_seconds, bobber_motion_check_delay_seconds, \
     clear_screenshots_before_each_cast as default_clear_screenshots_before_each_cast, \
-    wow_window_title_substring, gui_window_title
+    wow_window_title_substring, gui_window_title, live_splash_watch, splash_watch_fps, \
+    splash_motion_compare_interval_seconds, splash_watch_progress_log_seconds, save_bobber_search_screenshots, \
+    save_screenshot_when_bobber_not_found, save_bite_clips, save_no_bite_clips
 
 logger = get_logger(__name__)
 
@@ -119,15 +121,31 @@ class FishingBot:
         controls_interaction = self.controls_interaction
         emergency_stop = self.emergency_stop
 
+        previous_state: FishingState | None = None
+        last_search_frame = None
+        watch_radius = 0
+        next_progress_log = 0.0
+        peak_diff = 0.0
+        peak_changed = 0.0
+        frames_since_progress_log = 0
+        record_clip = live_splash_watch and (save_bite_clips or save_no_bite_clips)
+        frame_interval = 1.0 / splash_watch_fps if splash_watch_fps > 0 else 0.0
+
         while (
             state != FishingState.STOPPED
             and iterations < max_state_machine_iterations
             and not emergency_stop.is_stop_requested()
         ):
-            iterations += 1
-            logger.info("State: %s (iteration %d)", state.name, iterations)
-            if on_state_change is not None:
-                on_state_change(state)
+            # The live splash watch runs this loop once per frame (~30 times
+            # a second): those frames don't count toward the iteration cap,
+            # and the state is only logged / reported when it changes.
+            if state != FishingState.WATCHING_FOR_SPLASH or splash_watch_attempts == 0:
+                iterations += 1
+            if state != previous_state:
+                logger.info("State: %s (iteration %d)", state.name, iterations)
+                if on_state_change is not None:
+                    on_state_change(state)
+                previous_state = state
 
             try:
                 if state == FishingState.IDLE:
@@ -138,6 +156,8 @@ class FishingBot:
                     controls_interaction.park_mouse()
                     controls_interaction.cast_fishing_line()
                     object_detection.reset_splash_watch()
+                    screenshot_capture.reset_clip()
+                    last_search_frame = None
                     splash_watch_attempts = 0
                     splash_watch_start_time = 0.0
                     bobber_search_attempts = 0
@@ -150,7 +170,9 @@ class FishingBot:
                     state = FishingState.WAITING_FOR_BOBBER
 
                 elif state == FishingState.WAITING_FOR_BOBBER:
-                    screenshot_frame = screenshot_capture.capture_screenshot(screenshot_number)
+                    screenshot_frame = screenshot_capture.capture_screenshot(screenshot_number,
+                                                                          save=save_bobber_search_screenshots)
+                    last_search_frame = screenshot_frame
                     screenshot_number += 1
                     bobber_search_attempts += 1
                     logger.info("Looking for bobber: attempt %d/%d", bobber_search_attempts,
@@ -163,7 +185,8 @@ class FishingBot:
                         # positive by checking for at least a little
                         # natural water motion before committing to it.
                         sleep(bobber_motion_check_delay_seconds)
-                        confirm_frame = screenshot_capture.capture_screenshot(screenshot_number)
+                        confirm_frame = screenshot_capture.capture_screenshot(screenshot_number,
+                                                                            save=save_bobber_search_screenshots)
                         screenshot_number += 1
 
                         if object_detection.is_bobber_candidate_static(
@@ -190,26 +213,63 @@ class FishingBot:
                         state = FishingState.IDLE
                         logger.info("Bobber not found within %d attempts; recasting.",
                                     max_bobber_search_attempts)
+                        if save_screenshot_when_bobber_not_found and not save_bobber_search_screenshots \
+                                and last_search_frame is not None:
+                            screenshot_capture.save_frame(last_search_frame,
+                                                          f"bobber_not_found_{screenshot_number:06d}")
                     else:
                         # Stay in WAITING_FOR_BOBBER and retry after a short delay.
                         sleep(bobber_search_retry_delay_seconds)
 
                 elif state == FishingState.WATCHING_FOR_SPLASH:
                     assert bobber_position is not None  # guaranteed by WAITING_FOR_BOBBER
+                    frame_start = perf_counter()
                     if splash_watch_attempts == 0:
                         splash_watch_start_time = monotonic()
+                        watch_radius = object_detection.splash_watch_radius() if live_splash_watch else 0
+                        next_progress_log = splash_watch_progress_log_seconds
+                        peak_diff = peak_changed = 0.0
+                        frames_since_progress_log = 0
+                        if live_splash_watch:
+                            logger.info("Watching for splash live around %s (%d fps target, %dpx box).",
+                                        bobber_position, splash_watch_fps, 2 * watch_radius)
 
-                    screenshot_frame = screenshot_capture.capture_screenshot(screenshot_number,
-                                                                          save=save_splash_watch_screenshots)
-                    screenshot_number += 1
+                    if live_splash_watch:
+                        # Small in-memory grab of just the bobber area; nothing saved to disk.
+                        screenshot_frame = screenshot_capture.capture_region(bobber_position, watch_radius,
+                                                                             record=record_clip)
+                    else:
+                        screenshot_frame = screenshot_capture.capture_screenshot(
+                            screenshot_number, save=save_splash_watch_screenshots)
+                        screenshot_number += 1
                     splash_watch_attempts += 1
                     elapsed_seconds = monotonic() - splash_watch_start_time
-                    logger.info("Watching for splash: attempt %d (%.1fs/%ds elapsed)", splash_watch_attempts,
-                                elapsed_seconds, splash_watch_timeout_seconds)
 
-                    splash_detected = object_detection.detect_splash(screenshot_frame, bobber_position)
+                    splash_detected = object_detection.detect_splash(
+                        screenshot_frame, bobber_position,
+                        compare_interval=splash_motion_compare_interval_seconds if live_splash_watch else None)
+
+                    if live_splash_watch:
+                        # One summary line per second instead of one per frame.
+                        frames_since_progress_log += 1
+                        check = getattr(object_detection, "last_motion_check", None)
+                        if isinstance(check, dict):
+                            peak_diff = max(peak_diff, check.get("mean_diff", 0.0))
+                            peak_changed = max(peak_changed, check.get("changed_ratio", 0.0))
+                        if isinstance(elapsed_seconds, (int, float)) and elapsed_seconds >= next_progress_log:
+                            logger.info("Watching for splash: %.1fs/%ds, %d frames in the last %.0fs, "
+                                        "peak change %.2f / %.0f%% moved",
+                                        elapsed_seconds, splash_watch_timeout_seconds, frames_since_progress_log,
+                                        splash_watch_progress_log_seconds, peak_diff, 100 * peak_changed)
+                            next_progress_log = elapsed_seconds + splash_watch_progress_log_seconds
+                            peak_diff = peak_changed = 0.0
+                            frames_since_progress_log = 0
+                    else:
+                        logger.info("Watching for splash: attempt %d (%.1fs/%ds elapsed)", splash_watch_attempts,
+                                    elapsed_seconds, splash_watch_timeout_seconds)
 
                     if splash_detected:
+                        logger.info("Bite detected after %.2fs (%d checks).", elapsed_seconds, splash_watch_attempts)
                         state = FishingState.REELING
                     elif elapsed_seconds >= splash_watch_timeout_seconds:
                         # No bite within the watch window -- this is normal
@@ -217,6 +277,12 @@ class FishingBot:
                         # than stopping the whole bot.
                         state = FishingState.IDLE
                         logger.info("No splash detected within %ds; recasting.", splash_watch_timeout_seconds)
+                        if record_clip and save_no_bite_clips:
+                            screenshot_capture.save_bite_clip("nobite", bobber_position,
+                                                              object_detection.last_bobber_height)
+                    elif live_splash_watch:
+                        # Pace to splash_watch_fps: sleep only what's left of this frame's slot.
+                        sleep(max(0.0, frame_interval - (perf_counter() - frame_start)))
                     else:
                         # Keep watching, pacing captures at wait_time_between_screenshots.
                         sleep(wait_time_between_screenshots)
@@ -242,13 +308,22 @@ class FishingBot:
                         waited = loot_window_open_delay_seconds
                         controls_interaction.loot_at(bobber_position)
                     controls_interaction.park_mouse()
+                    if record_clip and save_bite_clips:
+                        # Saved here, after the loot click, so it delays
+                        # neither the reel-in nor the loot click.
+                        screenshot_capture.save_bite_clip("bite", bobber_position,
+                                                          object_detection.last_bobber_height)
                     remaining = max(0.0, loot_wait_seconds - waited)
                     logger.info("Waiting %.1fs for looting to finish before recasting.", remaining)
                     sleep(remaining)
                     state = FishingState.IDLE
             except Exception:
                 logger.exception("Unexpected error while handling state %s; aborting.", state.name)
+                screenshot_capture.close_live_session()
                 raise
+
+        # The live capture session belongs to this (bot) thread; close it here.
+        screenshot_capture.close_live_session()
 
         if on_state_change is not None:
             on_state_change(state)

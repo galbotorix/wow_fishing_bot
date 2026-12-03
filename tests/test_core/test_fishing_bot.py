@@ -368,6 +368,7 @@ def test_waits_for_loot_before_recasting(mocks, mock_sleep):
     order = []
     mocks["controls_interaction"].reel_in_bobber.side_effect = lambda *a: order.append("reel")
     mocks["controls_interaction"].loot_at.side_effect = lambda *a: order.append("loot")
+    mocks["controls_interaction"].loot_at.side_effect = lambda *a: order.append("loot")
     mocks["controls_interaction"].park_mouse.side_effect = lambda *a: order.append("park")
     mocks["controls_interaction"].cast_fishing_line.side_effect = lambda *a: order.append("cast")
     mock_sleep.side_effect = lambda seconds: order.append(("sleep", seconds))
@@ -450,3 +451,96 @@ def test_settings_are_handed_to_the_controls(mocks, monkeypatch):
     FishingBot(settings=settings)
 
     fishing_bot_module.ControlsInteraction.assert_called_with(settings)
+
+# --- Live splash watch & fewer screenshots ---
+
+def test_live_watch_grabs_only_the_bobber_area_and_compares_at_the_tuned_spacing(mocks):
+    bobber_position = (111, 222)
+    mocks["object_detection"].find_bobber.return_value = bobber_position
+    mocks["object_detection"].splash_watch_radius.return_value = 70
+    mocks["object_detection"].detect_splash.side_effect = [False, False, True]
+    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * (start_delay_seconds + 7) + [True] * 100
+
+    FishingBot().run()
+
+    capture = mocks["screenshot_capture"]
+    # Full-screen captures only for finding the bobber (search + motion confirm), none while watching.
+    assert capture.capture_screenshot.call_count == 2
+    assert capture.capture_region.call_count == 3
+    for call in capture.capture_region.call_args_list:
+        assert call.args[:2] == (bobber_position, 70)
+    for call in mocks["object_detection"].detect_splash.call_args_list:
+        assert call.kwargs["compare_interval"] == fishing_bot_module.splash_motion_compare_interval_seconds
+
+
+def test_bobber_search_screenshots_are_not_saved_by_default(mocks):
+    mocks["object_detection"].find_bobber.return_value = (1, 2)
+    mocks["object_detection"].detect_splash.return_value = True
+    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * (start_delay_seconds + 5) + [True] * 100
+
+    FishingBot().run()
+
+    for call in mocks["screenshot_capture"].capture_screenshot.call_args_list:
+        assert call.kwargs.get("save") is False
+
+
+def test_saves_one_screenshot_when_the_bobber_is_never_found(mocks, monkeypatch):
+    monkeypatch.setattr(fishing_bot_module, "max_bobber_search_attempts", 3)
+    mocks["object_detection"].find_bobber.return_value = None
+    # countdown + IDLE, CASTING, 3 search attempts, then stop
+    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * (start_delay_seconds + 5) + [True] * 100
+
+    FishingBot().run()
+
+    mocks["screenshot_capture"].save_frame.assert_called_once()
+
+
+def test_saves_a_bite_clip_after_reeling_in_and_looting(mocks):
+    order = []
+    mocks["object_detection"].find_bobber.return_value = (5, 6)
+    mocks["object_detection"].last_bobber_height = 50
+    mocks["object_detection"].detect_splash.return_value = True
+    mocks["controls_interaction"].reel_in_bobber.side_effect = lambda *a: order.append("reel")
+    mocks["controls_interaction"].loot_at.side_effect = lambda *a: order.append("loot")
+    mocks["screenshot_capture"].save_bite_clip.side_effect = lambda *a, **k: order.append("clip")
+    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * (start_delay_seconds + 6) + [True] * 100
+
+    FishingBot().run()
+
+    assert order == ["reel", "loot", "clip"]  # never delays the reel-in or the loot click
+    mocks["screenshot_capture"].save_bite_clip.assert_called_once_with("bite", (5, 6), 50)
+    mocks["screenshot_capture"].reset_clip.assert_called()  # cleared before the cast
+    for call in mocks["screenshot_capture"].capture_region.call_args_list:
+        assert call.kwargs["record"] is True
+
+
+def test_state_is_reported_once_per_state_not_once_per_live_frame(mocks):
+    mocks["object_detection"].find_bobber.return_value = (1, 2)
+    mocks["object_detection"].detect_splash.side_effect = [False] * 50 + [True]
+    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * (start_delay_seconds + 4 + 51) + [True] * 100
+
+    state_changes = []
+    FishingBot().run(on_state_change=state_changes.append)
+
+    assert state_changes.count(FishingState.WATCHING_FOR_SPLASH) == 1
+    mocks["controls_interaction"].reel_in_bobber.assert_called_once()
+
+
+def test_live_watch_frames_do_not_use_up_the_iteration_cap(mocks, monkeypatch):
+    monkeypatch.setattr(fishing_bot_module, "max_state_machine_iterations", 6)
+    mocks["object_detection"].find_bobber.return_value = (1, 2)
+    # 200 watch frames would blow a cap of 6 if they counted.
+    mocks["object_detection"].detect_splash.side_effect = [False] * 200 + [True] + [False] * 1000
+    mocks["emergency_stop"].is_stop_requested.return_value = False
+
+    FishingBot().run()
+
+    mocks["controls_interaction"].reel_in_bobber.assert_called_once()
+
+
+def test_live_session_is_closed_when_the_bot_stops(mocks):
+    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * start_delay_seconds + [True] * 100
+
+    FishingBot().run()
+
+    mocks["screenshot_capture"].close_live_session.assert_called_once()

@@ -1,0 +1,1087 @@
+From 222e92cd9098b6dc15e9db828a18ea0fa7d147e5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 01:43:50 +0300
+Subject: [PATCH] Live splash watch and far fewer screenshots
+
+- Splash watch grabs only a small box around the bobber from one reused
+  capture session, in memory, ~30 times a second (live_splash_watch,
+  splash_watch_fps). Full-screen grabs are now only used to find the bobber.
+- Motion detector compares each live frame with the frame ~0.1s earlier
+  (splash_motion_compare_interval_seconds), so the thresholds tuned at
+  0.1-0.2s spacing stay valid; baseline still learns once per 0.1s.
+- One summary log line per second while watching instead of one per frame;
+  state changes logged/reported once; watch frames don't use up the
+  iteration cap.
+- Bobber-search frames are no longer saved; only the last frame of a cast
+  where no bobber was found is kept.
+- After each bite the last few seconds of the watch area are saved as a
+  small .npz in the test-fixture format (save_bite_clips), for tuning
+  without recording a video. Oldest clips beyond max_saved_bite_clips are
+  deleted; Clear Screenshots removes them too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Q6zNuRpYWPa27T812A4t9z
+---
+ README.md                                |  33 ++++--
+ core/fishing_bot.py                      | 105 ++++++++++++++---
+ core/object_detection.py                 | 122 +++++++++++++++-----
+ core/screenshot_capture.py               | 140 ++++++++++++++++++++++-
+ core/screenshot_frame.py                 |   2 +-
+ support/constants.py                     |  30 ++++-
+ tests/test_core/test_fishing_bot.py      |  94 +++++++++++++++
+ tests/test_core/test_live_capture.py     | 139 ++++++++++++++++++++++
+ tests/test_core/test_object_detection.py |  81 +++++++++++++
+ 9 files changed, 684 insertions(+), 62 deletions(-)
+ create mode 100644 tests/test_core/test_live_capture.py
+
+diff --git a/README.md b/README.md
+index 38f8ff5..190890b 100644
+--- a/README.md
++++ b/README.md
+@@ -43,15 +43,17 @@ IDLE → CASTING → WAITING_FOR_BOBBER → WATCHING_FOR_SPLASH → REELING →
+    weak. Retries up to `max_bobber_search_attempts` times (with a short delay
+    between attempts) before giving up on this cast and **recasting** (this can
+    happen normally — missed cast, bobber briefly obscured, etc.).
+-4. **WATCHING_FOR_SPLASH** — once the bobber's position is known, this is the
+-   background polling loop: a screenshot is taken and analyzed for a splash
+-   (a brightness/pixel-density heuristic near the bobber) **every
+-   `wait_time_between_screenshots` seconds (0.2s by default)**. This repeats
+-   until **`splash_watch_timeout_seconds` (default 30) of real wall-clock time**
+-   has elapsed, matching WoW Forever's maximum bite wait time (a fixed attempt
+-   count was tried first but proved unreliable, since real screenshot capture
+-   overhead pushes the actual per-attempt cadence well above the nominal
+-   sleep interval).
++4. **WATCHING_FOR_SPLASH** — once the bobber's position is known, the bot
++   watches it **live**: it grabs only a small box around the bobber from one
++   reused capture session, in memory, about **`splash_watch_fps` (30) times a
++   second**, and runs the motion bite detector on every frame. Each frame is
++   compared with the frame from ~`splash_motion_compare_interval_seconds`
++   (0.1s) before it, the spacing the bite thresholds were tuned on. The log
++   gets one summary line per second instead of one line per frame. Set
++   `live_splash_watch = False` to go back to full-screen checks every
++   `wait_time_between_screenshots`. The watch lasts at most
++   **`splash_watch_timeout_seconds` (default 30) of real wall-clock time**,
++   matching WoW Forever's maximum bite wait time.
+    - **Splash detected** → go to REELING.
+    - **No splash within the watch window** → this is normal (the fish just
+      hasn't bitten yet), so the bot **recasts**: it goes back to IDLE and
+@@ -68,8 +70,17 @@ press **Stop**, close the GUI window, or press the emergency-stop hotkey
+ 
+ - **Stop button / `Esc` hotkey / closing the window** all go through the same
+   `request_stop()` mechanism, which is checked at the top of every loop
+-  iteration — the bot halts within at most one iteration (at most ~0.2s if
+-  it's mid-splash-watch).
++  iteration — the bot halts within at most one iteration (one ~0.03s frame
++  if it's mid-splash-watch).
++- Few screenshots are saved now: bobber-search frames stay in memory, except
++  the last frame of a cast where no bobber was found
++  (`bobber_not_found_*.png`). After each detected bite, the last
++  `bite_clip_seconds` of the live watch area are saved as
++  `clip_*_bite.npz` (same format as `tests/fixtures/real_*_sequence.npz`, so
++  it can be replayed for tuning). Only the newest `max_saved_bite_clips` are
++  kept. Switches: `save_bobber_search_screenshots`,
++  `save_screenshot_when_bobber_not_found`, `save_bite_clips`,
++  `save_no_bite_clips`.
+ - On shutdown, the bot unregisters the global emergency-stop hotkey. Saved
+   screenshots are **never deleted automatically** — they're the primary
+   debugging aid for figuring out why detection failed, and auto-deleting them
+diff --git a/core/fishing_bot.py b/core/fishing_bot.py
+index 20a5b3a..d821d8d 100644
+--- a/core/fishing_bot.py
++++ b/core/fishing_bot.py
+@@ -1,4 +1,4 @@
+-from time import monotonic, sleep
++from time import monotonic, perf_counter, sleep
+ from typing import Callable, Optional
+ 
+ from core.controls_interaction import ControlsInteraction
+@@ -15,7 +15,9 @@ from support.constants import max_state_machine_iterations, splash_watch_timeout
+     wait_time_between_screenshots, save_splash_watch_screenshots, loot_wait_seconds, \
+     loot_window_open_delay_seconds, start_delay_seconds, bobber_motion_check_delay_seconds, \
+     clear_screenshots_before_each_cast as default_clear_screenshots_before_each_cast, \
+-    wow_window_title_substring, gui_window_title
++    wow_window_title_substring, gui_window_title, live_splash_watch, splash_watch_fps, \
++    splash_motion_compare_interval_seconds, splash_watch_progress_log_seconds, save_bobber_search_screenshots, \
++    save_screenshot_when_bobber_not_found, save_bite_clips, save_no_bite_clips
+ 
+ logger = get_logger(__name__)
+ 
+@@ -119,15 +121,31 @@ class FishingBot:
+         controls_interaction = self.controls_interaction
+         emergency_stop = self.emergency_stop
+ 
++        previous_state: FishingState | None = None
++        last_search_frame = None
++        watch_radius = 0
++        next_progress_log = 0.0
++        peak_diff = 0.0
++        peak_changed = 0.0
++        frames_since_progress_log = 0
++        record_clip = live_splash_watch and (save_bite_clips or save_no_bite_clips)
++        frame_interval = 1.0 / splash_watch_fps if splash_watch_fps > 0 else 0.0
++
+         while (
+             state != FishingState.STOPPED
+             and iterations < max_state_machine_iterations
+             and not emergency_stop.is_stop_requested()
+         ):
+-            iterations += 1
+-            logger.info("State: %s (iteration %d)", state.name, iterations)
+-            if on_state_change is not None:
+-                on_state_change(state)
++            # The live splash watch runs this loop once per frame (~30 times
++            # a second): those frames don't count toward the iteration cap,
++            # and the state is only logged / reported when it changes.
++            if state != FishingState.WATCHING_FOR_SPLASH or splash_watch_attempts == 0:
++                iterations += 1
++            if state != previous_state:
++                logger.info("State: %s (iteration %d)", state.name, iterations)
++                if on_state_change is not None:
++                    on_state_change(state)
++                previous_state = state
+ 
+             try:
+                 if state == FishingState.IDLE:
+@@ -138,6 +156,8 @@ class FishingBot:
+                     controls_interaction.park_mouse()
+                     controls_interaction.cast_fishing_line()
+                     object_detection.reset_splash_watch()
++                    screenshot_capture.reset_clip()
++                    last_search_frame = None
+                     splash_watch_attempts = 0
+                     splash_watch_start_time = 0.0
+                     bobber_search_attempts = 0
+@@ -150,7 +170,9 @@ class FishingBot:
+                     state = FishingState.WAITING_FOR_BOBBER
+ 
+                 elif state == FishingState.WAITING_FOR_BOBBER:
+-                    screenshot_frame = screenshot_capture.capture_screenshot(screenshot_number)
++                    screenshot_frame = screenshot_capture.capture_screenshot(screenshot_number,
++                                                                          save=save_bobber_search_screenshots)
++                    last_search_frame = screenshot_frame
+                     screenshot_number += 1
+                     bobber_search_attempts += 1
+                     logger.info("Looking for bobber: attempt %d/%d", bobber_search_attempts,
+@@ -163,7 +185,8 @@ class FishingBot:
+                         # positive by checking for at least a little
+                         # natural water motion before committing to it.
+                         sleep(bobber_motion_check_delay_seconds)
+-                        confirm_frame = screenshot_capture.capture_screenshot(screenshot_number)
++                        confirm_frame = screenshot_capture.capture_screenshot(screenshot_number,
++                                                                            save=save_bobber_search_screenshots)
+                         screenshot_number += 1
+ 
+                         if object_detection.is_bobber_candidate_static(
+@@ -190,26 +213,63 @@ class FishingBot:
+                         state = FishingState.IDLE
+                         logger.info("Bobber not found within %d attempts; recasting.",
+                                     max_bobber_search_attempts)
++                        if save_screenshot_when_bobber_not_found and not save_bobber_search_screenshots \
++                                and last_search_frame is not None:
++                            screenshot_capture.save_frame(last_search_frame,
++                                                          f"bobber_not_found_{screenshot_number:06d}")
+                     else:
+                         # Stay in WAITING_FOR_BOBBER and retry after a short delay.
+                         sleep(bobber_search_retry_delay_seconds)
+ 
+                 elif state == FishingState.WATCHING_FOR_SPLASH:
+                     assert bobber_position is not None  # guaranteed by WAITING_FOR_BOBBER
++                    frame_start = perf_counter()
+                     if splash_watch_attempts == 0:
+                         splash_watch_start_time = monotonic()
+-
+-                    screenshot_frame = screenshot_capture.capture_screenshot(screenshot_number,
+-                                                                          save=save_splash_watch_screenshots)
+-                    screenshot_number += 1
++                        watch_radius = object_detection.splash_watch_radius() if live_splash_watch else 0
++                        next_progress_log = splash_watch_progress_log_seconds
++                        peak_diff = peak_changed = 0.0
++                        frames_since_progress_log = 0
++                        if live_splash_watch:
++                            logger.info("Watching for splash live around %s (%d fps target, %dpx box).",
++                                        bobber_position, splash_watch_fps, 2 * watch_radius)
++
++                    if live_splash_watch:
++                        # Small in-memory grab of just the bobber area; nothing saved to disk.
++                        screenshot_frame = screenshot_capture.capture_region(bobber_position, watch_radius,
++                                                                             record=record_clip)
++                    else:
++                        screenshot_frame = screenshot_capture.capture_screenshot(
++                            screenshot_number, save=save_splash_watch_screenshots)
++                        screenshot_number += 1
+                     splash_watch_attempts += 1
+                     elapsed_seconds = monotonic() - splash_watch_start_time
+-                    logger.info("Watching for splash: attempt %d (%.1fs/%ds elapsed)", splash_watch_attempts,
+-                                elapsed_seconds, splash_watch_timeout_seconds)
+ 
+-                    splash_detected = object_detection.detect_splash(screenshot_frame, bobber_position)
++                    splash_detected = object_detection.detect_splash(
++                        screenshot_frame, bobber_position,
++                        compare_interval=splash_motion_compare_interval_seconds if live_splash_watch else None)
++
++                    if live_splash_watch:
++                        # One summary line per second instead of one per frame.
++                        frames_since_progress_log += 1
++                        check = getattr(object_detection, "last_motion_check", None)
++                        if isinstance(check, dict):
++                            peak_diff = max(peak_diff, check.get("mean_diff", 0.0))
++                            peak_changed = max(peak_changed, check.get("changed_ratio", 0.0))
++                        if isinstance(elapsed_seconds, (int, float)) and elapsed_seconds >= next_progress_log:
++                            logger.info("Watching for splash: %.1fs/%ds, %d frames in the last %.0fs, "
++                                        "peak change %.2f / %.0f%% moved",
++                                        elapsed_seconds, splash_watch_timeout_seconds, frames_since_progress_log,
++                                        splash_watch_progress_log_seconds, peak_diff, 100 * peak_changed)
++                            next_progress_log = elapsed_seconds + splash_watch_progress_log_seconds
++                            peak_diff = peak_changed = 0.0
++                            frames_since_progress_log = 0
++                    else:
++                        logger.info("Watching for splash: attempt %d (%.1fs/%ds elapsed)", splash_watch_attempts,
++                                    elapsed_seconds, splash_watch_timeout_seconds)
+ 
+                     if splash_detected:
++                        logger.info("Bite detected after %.2fs (%d checks).", elapsed_seconds, splash_watch_attempts)
+                         state = FishingState.REELING
+                     elif elapsed_seconds >= splash_watch_timeout_seconds:
+                         # No bite within the watch window -- this is normal
+@@ -217,6 +277,12 @@ class FishingBot:
+                         # than stopping the whole bot.
+                         state = FishingState.IDLE
+                         logger.info("No splash detected within %ds; recasting.", splash_watch_timeout_seconds)
++                        if record_clip and save_no_bite_clips:
++                            screenshot_capture.save_bite_clip("nobite", bobber_position,
++                                                              object_detection.last_bobber_height)
++                    elif live_splash_watch:
++                        # Pace to splash_watch_fps: sleep only what's left of this frame's slot.
++                        sleep(max(0.0, frame_interval - (perf_counter() - frame_start)))
+                     else:
+                         # Keep watching, pacing captures at wait_time_between_screenshots.
+                         sleep(wait_time_between_screenshots)
+@@ -242,14 +308,23 @@ class FishingBot:
+                         waited = loot_window_open_delay_seconds
+                         controls_interaction.loot_at(bobber_position)
+                     controls_interaction.park_mouse()
++                    if record_clip and save_bite_clips:
++                        # Saved here, after the loot click, so it delays
++                        # neither the reel-in nor the loot click.
++                        screenshot_capture.save_bite_clip("bite", bobber_position,
++                                                          object_detection.last_bobber_height)
+                     remaining = max(0.0, loot_wait_seconds - waited)
+                     logger.info("Waiting %.1fs for looting to finish before recasting.", remaining)
+                     sleep(remaining)
+                     state = FishingState.IDLE
+             except Exception:
+                 logger.exception("Unexpected error while handling state %s; aborting.", state.name)
++                screenshot_capture.close_live_session()
+                 raise
+ 
++        # The live capture session belongs to this (bot) thread; close it here.
++        screenshot_capture.close_live_session()
++
+         if on_state_change is not None:
+             on_state_change(state)
+ 
+diff --git a/core/object_detection.py b/core/object_detection.py
+index 5c691aa..0e20b0c 100644
+--- a/core/object_detection.py
++++ b/core/object_detection.py
+@@ -1,3 +1,4 @@
++from collections import deque
+ from pathlib import Path
+ from typing import Optional
+ 
+@@ -24,7 +25,7 @@ from support.constants import assets_dir_name, templates_dir_name, bobber_templa
+     splash_motion_min_changed_ratio, splash_motion_background_min_diff, \
+     splash_motion_background_min_changed_ratio, splash_motion_background_history, \
+     splash_motion_radius_per_bobber_height, splash_motion_min_radius, splash_motion_max_radius, \
+-    splash_motion_use_calm_check
++    splash_motion_use_calm_check, live_capture_margin
+ 
+ logger = get_logger(__name__)
+ 
+@@ -71,6 +72,14 @@ class ObjectDetection:
+         self._motion_baseline_diffs: list[float] = []
+         self._calm_regions: list[np.ndarray] = []
+         self._motion_radius: Optional[int] = None
++        # Live mode (frames much closer together than the tuning spacing):
++        # recent (timestamp, region) pairs to pick a comparison frame from,
++        # and when the baseline / calm picture last learned from a frame.
++        self._motion_history: deque = deque()
++        self._last_learn_time: Optional[float] = None
++        # Numbers from the last motion check, for the bot's once-a-second
++        # summary log: mean_diff, required_diff, changed_ratio, learning.
++        self.last_motion_check: Optional[dict] = None
+ 
+     @staticmethod
+     def __load_template_gray(template_path: Path) -> Optional[np.ndarray]:
+@@ -537,10 +546,21 @@ class ObjectDetection:
+         self._motion_baseline_diffs = []
+         self._calm_regions = []
+         self._motion_radius = None
++        self._motion_history = deque()
++        self._last_learn_time = None
++        self.last_motion_check = None
++
++    def splash_watch_radius(self) -> int:
++        """
++        Half-size of the box the live splash watch needs to grab around the
++        bobber: enough for both detectors' watch areas plus a margin.
++        """
++        motion_radius = self._motion_radius or self.motion_radius_for_bobber_height(self.last_bobber_height)
++        return max(motion_radius, splash_region_radius) + live_capture_margin
+ 
+     @handle_errors()
+     def detect_splash(self, frame: ScreenshotFrame, bobber_position: tuple[int, int],
+-                      mode: Optional[str] = None) -> bool:
++                      mode: Optional[str] = None, compare_interval: Optional[float] = None) -> bool:
+         """
+         Detects a bite using the detector chosen by `splash_detection_mode`
+         ("motion", "brightness" or "either"), or by `mode` if given.
+@@ -548,16 +568,21 @@ class ObjectDetection:
+         The motion detector needs to see consecutive frames from the same
+         cast, so call this once per captured frame and call
+         reset_splash_watch() before each new cast.
++
++        `compare_interval` (seconds) is for live watching, where frames come
++        faster than the motion thresholds were tuned for: see
++        detect_splash_by_motion().
+         """
+         mode = mode or splash_detection_mode
+         if mode == "brightness":
+-            return self.detect_splash_by_brightness(frame, bobber_position)
++            return self.detect_splash_by_brightness(frame, bobber_position, quiet=compare_interval is not None)
+         if mode == "motion":
+-            return self.detect_splash_by_motion(frame, bobber_position)
++            return self.detect_splash_by_motion(frame, bobber_position, compare_interval)
+         if mode == "either":
+             # Evaluate both so the motion detector always sees every frame.
+-            by_motion = self.detect_splash_by_motion(frame, bobber_position)
+-            by_brightness = self.detect_splash_by_brightness(frame, bobber_position)
++            by_motion = self.detect_splash_by_motion(frame, bobber_position, compare_interval)
++            by_brightness = self.detect_splash_by_brightness(frame, bobber_position,
++                                                             quiet=compare_interval is not None)
+             return by_motion or by_brightness
+         raise ValueError(f"Unknown splash_detection_mode: {mode!r} (use 'motion', 'brightness' or 'either')")
+ 
+@@ -570,12 +595,13 @@ class ObjectDetection:
+         return max(splash_motion_min_radius, min(splash_motion_max_radius, radius))
+ 
+     @handle_errors()
+-    def detect_splash_by_motion(self, frame: ScreenshotFrame, bobber_position: tuple[int, int]) -> bool:
++    def detect_splash_by_motion(self, frame: ScreenshotFrame, bobber_position: tuple[int, int],
++                                compare_interval: Optional[float] = None) -> bool:
+         """
+         Detects a bite as a sudden burst of movement around the bobber,
+         regardless of what the splash animation looks like.
+ 
+-        Each frame is compared with the previous one. The first
++        Each frame is compared with an earlier one. The first
+         `splash_motion_baseline_frames` comparisons learn how much the
+         water normally changes (ripples, bobber bobbing). After that, a
+         frame counts as a bite when its change is both
+@@ -583,7 +609,18 @@ class ObjectDetection:
+           - above the absolute floors `splash_motion_min_diff` and
+             `splash_motion_min_changed_ratio`,
+         so tiny noise on perfectly still water can't trigger it.
++
++        Without `compare_interval` the earlier frame is simply the previous
++        one (the bot used to check every ~0.1-0.2s, which the thresholds
++        were tuned on). With it -- live watching, e.g. 30 frames a second --
++        every frame is compared with the frame from about `compare_interval`
++        seconds before it (by frame.timestamp), so the change measured is
++        the same as at the tuned spacing, just checked on every frame. The
++        learned baseline is also only updated once per `compare_interval`,
++        so it still covers the same stretch of time as before.
+         """
++        live = bool(compare_interval)
++        log = logger.debug if live else logger.info  # live: ~30 checks/s, too many for the log
+         if self._motion_radius is None:
+             self._motion_radius = self.motion_radius_for_bobber_height(self.last_bobber_height)
+         region_gray = self.__extract_region_gray(frame, bobber_position, self._motion_radius)
+@@ -592,25 +629,49 @@ class ObjectDetection:
+         # Light blur so compression noise / single-pixel shimmer doesn't count as motion.
+         region_gray = cv2.GaussianBlur(region_gray, (5, 5), 0)
+ 
+-        previous = self._previous_splash_region
+-        self._previous_splash_region = region_gray
++        if live:
++            now = frame.timestamp
++            # Small tolerance so frames ~exactly compare_interval apart count (timer jitter).
++            min_age = compare_interval * 0.9
++            previous = None
++            for t, region in reversed(self._motion_history):
++                if now - t >= min_age:
++                    previous = region
++                    break
++            self._motion_history.append((now, region_gray))
++            # Keep only the newest frame that's already old enough, plus everything newer.
++            while len(self._motion_history) >= 2 and now - self._motion_history[1][0] >= min_age:
++                self._motion_history.popleft()
++            learn_now = self._last_learn_time is None or now - self._last_learn_time >= min_age
++        else:
++            previous = self._previous_splash_region
++            self._previous_splash_region = region_gray
++            now = None
++            learn_now = True
++
+         if previous is None or previous.shape != region_gray.shape:
+-            self._calm_regions = [region_gray]
+-            logger.info("Motion splash check near %s: first frame, learning water motion (watch radius %dpx).",
+-                        bobber_position, self._motion_radius)
++            if not live or not self._calm_regions:
++                self._calm_regions = [region_gray]
++                log("Motion splash check near %s: first frame, learning water motion (watch radius %dpx).",
++                    bobber_position, self._motion_radius)
++            self.last_motion_check = {"mean_diff": 0.0, "required_diff": 0.0, "changed_ratio": 0.0,
++                                      "learning": True}
+             return False
+ 
+-        # Check 1: sudden change since the previous screenshot.
++        # Check 1: sudden change since the earlier frame.
+         abs_diff = cv2.absdiff(region_gray, previous)
+         mean_diff = float(abs_diff.mean())
+         changed_ratio = float(np.count_nonzero(abs_diff > splash_motion_pixel_threshold)) / abs_diff.size
+ 
+         if len(self._motion_baseline_diffs) < splash_motion_baseline_frames:
+-            self._motion_baseline_diffs.append(mean_diff)
+-            self._calm_regions.append(region_gray)
+-            logger.info("Motion splash check near %s: learning water motion (%d/%d), diff=%.2f",
+-                        bobber_position, len(self._motion_baseline_diffs), splash_motion_baseline_frames,
+-                        mean_diff)
++            if learn_now:
++                self._motion_baseline_diffs.append(mean_diff)
++                self._calm_regions.append(region_gray)
++                self._last_learn_time = now
++                log("Motion splash check near %s: learning water motion (%d/%d), diff=%.2f",
++                    bobber_position, len(self._motion_baseline_diffs), splash_motion_baseline_frames, mean_diff)
++            self.last_motion_check = {"mean_diff": mean_diff, "required_diff": 0.0, "changed_ratio": changed_ratio,
++                                      "learning": True}
+             return False
+ 
+         baseline = float(np.median(self._motion_baseline_diffs))
+@@ -627,22 +688,27 @@ class ObjectDetection:
+             bg_ratio >= splash_motion_background_min_changed_ratio
+ 
+         is_splash = spike or disturbed
+-        logger.info("Motion splash check near %s: frame-diff=%.2f (need %.2f) changed=%.3f (need %.3f) | "
+-                    "vs-calm=%.2f (need %.2f) changed=%.3f (need %.3f) -> %s",
+-                    bobber_position, mean_diff, required_diff, changed_ratio, splash_motion_min_changed_ratio,
+-                    bg_mean, splash_motion_background_min_diff, bg_ratio,
+-                    splash_motion_background_min_changed_ratio, "SPLASH" if is_splash else "no splash")
+-
+-        if not is_splash:
++        self.last_motion_check = {"mean_diff": mean_diff, "required_diff": required_diff,
++                                  "changed_ratio": changed_ratio, "learning": False}
++        (logger.info if is_splash else log)(
++            "Motion splash check near %s: frame-diff=%.2f (need %.2f) changed=%.3f (need %.3f) | "
++            "vs-calm=%.2f (need %.2f) changed=%.3f (need %.3f) -> %s",
++            bobber_position, mean_diff, required_diff, changed_ratio, splash_motion_min_changed_ratio,
++            bg_mean, splash_motion_background_min_diff, bg_ratio,
++            splash_motion_background_min_changed_ratio, "SPLASH" if is_splash else "no splash")
++
++        if not is_splash and learn_now:
+             # Keep both references current (lighting, slow drift) with rolling windows.
+             self._motion_baseline_diffs.append(mean_diff)
+             self._motion_baseline_diffs = self._motion_baseline_diffs[-max(splash_motion_baseline_frames, 8):]
+             self._calm_regions.append(region_gray)
+             self._calm_regions = self._calm_regions[-splash_motion_background_history:]
++            self._last_learn_time = now
+         return is_splash
+ 
+     @handle_errors()
+-    def detect_splash_by_brightness(self, frame: ScreenshotFrame, bobber_position: tuple[int, int]) -> bool:
++    def detect_splash_by_brightness(self, frame: ScreenshotFrame, bobber_position: tuple[int, int],
++                                    quiet: bool = False) -> bool:
+         """
+         Detects a splash via a bright-pixel-ratio heuristic in a small
+         region around `bobber_position` (absolute screen coordinates).
+@@ -662,7 +728,7 @@ class ObjectDetection:
+         bright_ratio = bright_pixel_count / region_gray.size if region_gray.size else 0.0
+ 
+         is_splash = bright_ratio >= splash_pixel_ratio_threshold
+-        logger.info("Splash check near %s: bright_ratio=%.4f, threshold=%.4f -> %s",
++        (logger.debug if quiet and not is_splash else logger.info)("Splash check near %s: bright_ratio=%.4f, threshold=%.4f -> %s",
+                     bobber_position, bright_ratio, splash_pixel_ratio_threshold,
+                     "SPLASH" if is_splash else "no splash")
+         return is_splash
+diff --git a/core/screenshot_capture.py b/core/screenshot_capture.py
+index 7b35259..d9e3128 100644
+--- a/core/screenshot_capture.py
++++ b/core/screenshot_capture.py
+@@ -1,5 +1,7 @@
++import threading
++from collections import deque
+ from pathlib import Path
+-from time import time
++from time import perf_counter, strftime, time
+ from typing import Optional
+ 
+ import cv2
+@@ -12,7 +14,8 @@ from core.screenshot_frame import ScreenshotFrame
+ from support.app_error_handling import InvalidMonitorError, handle_errors
+ from support.app_logging import get_logger
+ from support.constants import monitor_number_where_the_screenshot_is_taken, \
+-    screenshot_area, screenshots_output_dir_name, capture_full_screen, auto_select_monitor_from_game_window
++    screenshot_area, screenshots_output_dir_name, capture_full_screen, auto_select_monitor_from_game_window, \
++    bite_clip_seconds, max_saved_bite_clips
+ from support.window_utils import get_game_window, get_window_rect
+ 
+ 
+@@ -26,6 +29,16 @@ class ScreenshotCapture:
+         self.output_dir = project_root / screenshots_output_dir_name
+         self.output_dir.mkdir(exist_ok=True)
+         self._last_logged_monitor: Optional[int] = None
++        # Screen rectangle of the monitor used by the last full capture; live
++        # watch-area grabs are kept inside it.
++        self._last_monitor_rect: Optional[dict] = None
++        # Long-lived mss session for the live watch-area grabs. mss sessions
++        # belong to the thread that opened them (GDI handles on Windows), and
++        # the bot runs on a background thread, so one is kept per thread.
++        self._live = threading.local()
++        # Recent live frames (perf_counter time, grayscale image, origin) for bite clips.
++        self._clip_frames: deque = deque()
++        self._clip_start_time: Optional[float] = None
+ 
+     @staticmethod
+     def monitor_index_for_point(monitors: list[dict], x: int, y: int) -> Optional[int]:
+@@ -116,6 +129,8 @@ class ScreenshotCapture:
+             )
+             output = self.output_dir / filename
+ 
++            self._last_monitor_rect = {k: mon[k] for k in ("left", "top", "width", "height")}
++
+             # Grab the data
+             sct_img = sct.grab(region)
+ 
+@@ -131,17 +146,130 @@ class ScreenshotCapture:
+                 origin=(region["left"], region["top"])
+             )
+ 
++    @staticmethod
++    def live_region(center: tuple[int, int], radius: int, monitor_rect: Optional[dict]) -> dict:
++        """
++        The square of `radius` pixels around `center` (screen coordinates),
++        moved/clipped so it stays inside `monitor_rect` when that's known.
++        """
++        size = 2 * radius
++        left, top = center[0] - radius, center[1] - radius
++        if monitor_rect is not None:
++            width = min(size, monitor_rect["width"])
++            height = min(size, monitor_rect["height"])
++            left = max(monitor_rect["left"], min(left, monitor_rect["left"] + monitor_rect["width"] - width))
++            top = max(monitor_rect["top"], min(top, monitor_rect["top"] + monitor_rect["height"] - height))
++        else:
++            width = height = size
++        return {"left": int(left), "top": int(top), "width": int(width), "height": int(height)}
++
++    def __live_session(self) -> MSSBase:
++        session = getattr(self._live, "sct", None)
++        if session is None:
++            session = MSS()
++            self._live.sct = session
++            logger.debug("Opened live capture session on thread %s", threading.current_thread().name)
++        return session
++
++    def close_live_session(self) -> None:
++        """Closes this thread's live capture session (call from the thread that used it)."""
++        session = getattr(self._live, "sct", None)
++        if session is not None:
++            self._live.sct = None
++            try:
++                session.close()
++            except Exception:  # closing is best-effort
++                logger.debug("Error closing live capture session", exc_info=True)
++
++    @handle_errors()
++    def capture_region(self, center: tuple[int, int], radius: int, record: bool = False) -> ScreenshotFrame:
++        """
++        Fast in-memory grab of just the box around `center` (the bobber),
++        reusing one capture session -- for the live splash watch. Never
++        writes to disk. With record=True the frame is also kept for
++        save_bite_clip().
++        """
++        region = self.live_region(center, radius, self._last_monitor_rect)
++        try:
++            sct_img = self.__live_session().grab(region)
++        except Exception:
++            # The session can go stale (display change, remote session
++            # reconnect): reopen it once and retry.
++            logger.warning("Live capture failed; reopening the capture session and retrying.", exc_info=True)
++            self.close_live_session()
++            sct_img = self.__live_session().grab(region)
++
++        image = cv2.cvtColor(np.array(sct_img), cv2.COLOR_BGRA2BGR)
++        frame = ScreenshotFrame(image=image, timestamp=perf_counter(), origin=(region["left"], region["top"]))
++        if record:
++            self.__record_clip_frame(frame)
++        return frame
++
++    def reset_clip(self) -> None:
++        """Forgets the recorded watch-area frames (call before each cast)."""
++        self._clip_frames.clear()
++        self._clip_start_time = None
++
++    def __record_clip_frame(self, frame: ScreenshotFrame) -> None:
++        if self._clip_start_time is None:
++            self._clip_start_time = frame.timestamp
++        gray = cv2.cvtColor(frame.image, cv2.COLOR_BGR2GRAY)
++        self._clip_frames.append((frame.timestamp, gray, frame.origin))
++        while self._clip_frames and frame.timestamp - self._clip_frames[0][0] > bite_clip_seconds:
++            self._clip_frames.popleft()
++
++    @handle_errors(reraise=False)  # a failed debug save must never stop the bot
++    def save_bite_clip(self, label: str, bobber_position: tuple[int, int],
++                       bobber_height: Optional[int] = None) -> Optional[Path]:
++        """
++        Saves the recorded watch-area frames as one compressed .npz in the
++        screenshots folder (same keys as the test fixtures: frames, times,
++        origin -- plus bobber_position and bobber_height), then deletes the
++        oldest clips beyond max_saved_bite_clips. Returns the file path.
++        """
++        if not self._clip_frames:
++            return None
++        # Only frames with the same box (it never moves during a cast, but be safe).
++        last_origin = self._clip_frames[-1][2]
++        frames = [(t, g) for t, g, o in self._clip_frames if o == last_origin and g.shape == self._clip_frames[-1][1].shape]
++        times = np.array([t - self._clip_start_time for t, _ in frames], dtype=np.float64)
++        path = self.output_dir / f"clip_{strftime('%Y%m%d-%H%M%S')}_{label}.npz"
++        np.savez_compressed(
++            path,
++            frames=np.stack([g for _, g in frames]),
++            times=times,
++            origin=np.array(last_origin, dtype=np.int64),
++            bobber_position=np.array(bobber_position, dtype=np.int64),
++            bobber_height=np.array(bobber_height if bobber_height else 0, dtype=np.int64),
++        )
++        logger.info("Saved %s clip (%d frames, %.1fs): %s", label, len(frames),
++                    times[-1] - times[0] if len(times) else 0.0, path)
++
++        clips = sorted(self.output_dir.glob("clip_*.npz"), key=lambda p: p.stat().st_mtime)
++        for old in clips[:-max_saved_bite_clips] if max_saved_bite_clips > 0 else []:
++            old.unlink(missing_ok=True)
++        return path
++
++    @handle_errors(reraise=False)  # a failed debug save must never stop the bot
++    def save_frame(self, frame: ScreenshotFrame, name: str) -> Path:
++        """Saves one in-memory frame as a PNG in the screenshots folder (for debugging)."""
++        path = self.output_dir / f"{name}.png"
++        cv2.imwrite(str(path), frame.image)
++        logger.info("Saved screenshot: %s", path)
++        return path
++
+     @handle_errors()
+     def clear_screenshots(self) -> None:
+         """
+-        Deletes every screenshot saved so far in output_dir. Intended to
++        Deletes every screenshot and bite clip saved so far in output_dir. Intended to
+         be called when the bot stops, since the screenshots are only a
+         debugging/analysis aid during a run and can pile up quickly
+         (one file every wait_time_between_screenshots while watching
+         for a splash).
+         """
+         deleted_count = 0
+-        for png_file in self.output_dir.glob("*.png"):
+-            png_file.unlink()
+-            deleted_count += 1
++        for pattern in ("*.png", "clip_*.npz"):
++            for saved_file in self.output_dir.glob(pattern):
++                saved_file.unlink()
++                deleted_count += 1
+         logger.info("Cleared %d screenshot(s) from %s", deleted_count, self.output_dir)
+diff --git a/core/screenshot_frame.py b/core/screenshot_frame.py
+index 15cdb5f..b13abff 100644
+--- a/core/screenshot_frame.py
++++ b/core/screenshot_frame.py
+@@ -7,5 +7,5 @@ class ScreenshotFrame:
+     """One captured screenshot plus the metadata needed to map crop-local
+     pixel coordinates back to screen coordinates."""
+     image: np.ndarray          # BGR, shape (H, W, 3)
+-    timestamp: float      # time.time() at capture
++    timestamp: float           # seconds at capture (time.perf_counter() for live frames) -- only gaps between frames matter
+     origin: tuple[int, int]    # (left, top) of the captured region, in screen pixels
+diff --git a/support/constants.py b/support/constants.py
+index a9ee293..dc2751e 100644
+--- a/support/constants.py
++++ b/support/constants.py
+@@ -18,7 +18,35 @@ screenshot_area = {
+     "width": 250,
+     "height": 250,
+ }
+-wait_time_between_screenshots = 0.05  # delay between consecutive splash-watch screenshots (keeps checks ~0.1-0.15s apart)
++wait_time_between_screenshots = 0.05  # delay between splash-watch screenshots; only used when live_splash_watch is off
++# Live splash watch: once the bobber is found, grab only a small box around
++# it from one long-lived capture session (no new session, no full-screen
++# grab, no PNG per frame) and check it up to splash_watch_fps times a
++# second. A grab that small costs ~1-2ms, so the bite is seen within one
++# frame instead of within the old ~0.1-0.15s check gap.
++live_splash_watch = True
++splash_watch_fps = 30
++live_capture_margin = 16  # extra pixels grabbed around the watch area, so detection never hits the box edge
++# The motion thresholds were tuned on frames 0.1-0.2s apart. At 30fps two
++# consecutive frames are only 0.033s apart and differ far less, so each
++# live frame is compared with the frame from ~this long ago instead. That
++# keeps the tuned thresholds valid while still checking every frame.
++splash_motion_compare_interval_seconds = 0.1
++splash_watch_progress_log_seconds = 1.0  # one summary log line per this many seconds while watching (not per frame)
++# Bobber search screenshots: the full-screen frames used to find the bobber
++# are kept in memory only. Saving a PNG of every attempt is off; just the
++# last frame of a cast where the bobber was never found is saved, since
++# that's the one worth looking at.
++save_bobber_search_screenshots = False
++save_screenshot_when_bobber_not_found = True
++# Bite clips: instead of screenshots, keep the last few seconds of the
++# live watch area in memory and, when a bite is detected, save them as one
++# small .npz (same format as tests/fixtures/real_*_sequence.npz: frames,
++# times, origin) -- ready to replay for tuning without recording a video.
++save_bite_clips = True
++save_no_bite_clips = False  # also save a clip when a cast times out with no bite (to check for missed bites)
++bite_clip_seconds = 4.0  # how much of the watch to keep before the bite
++max_saved_bite_clips = 20  # oldest clips are deleted beyond this
+ # Saving a full-screen PNG on every splash-watch check was most of the cost
+ # of each check, stretching the real gap between checks to ~0.5s -- long
+ # enough to sometimes step right over a bite (the visible splash only lasts
+diff --git a/tests/test_core/test_fishing_bot.py b/tests/test_core/test_fishing_bot.py
+index ef857b8..29f1770 100644
+--- a/tests/test_core/test_fishing_bot.py
++++ b/tests/test_core/test_fishing_bot.py
+@@ -368,6 +368,7 @@ def test_waits_for_loot_before_recasting(mocks, mock_sleep):
+     order = []
+     mocks["controls_interaction"].reel_in_bobber.side_effect = lambda *a: order.append("reel")
+     mocks["controls_interaction"].loot_at.side_effect = lambda *a: order.append("loot")
++    mocks["controls_interaction"].loot_at.side_effect = lambda *a: order.append("loot")
+     mocks["controls_interaction"].park_mouse.side_effect = lambda *a: order.append("park")
+     mocks["controls_interaction"].cast_fishing_line.side_effect = lambda *a: order.append("cast")
+     mock_sleep.side_effect = lambda seconds: order.append(("sleep", seconds))
+@@ -450,3 +451,96 @@ def test_settings_are_handed_to_the_controls(mocks, monkeypatch):
+     FishingBot(settings=settings)
+ 
+     fishing_bot_module.ControlsInteraction.assert_called_with(settings)
++
++# --- Live splash watch & fewer screenshots ---
++
++def test_live_watch_grabs_only_the_bobber_area_and_compares_at_the_tuned_spacing(mocks):
++    bobber_position = (111, 222)
++    mocks["object_detection"].find_bobber.return_value = bobber_position
++    mocks["object_detection"].splash_watch_radius.return_value = 70
++    mocks["object_detection"].detect_splash.side_effect = [False, False, True]
++    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * (start_delay_seconds + 7) + [True] * 100
++
++    FishingBot().run()
++
++    capture = mocks["screenshot_capture"]
++    # Full-screen captures only for finding the bobber (search + motion confirm), none while watching.
++    assert capture.capture_screenshot.call_count == 2
++    assert capture.capture_region.call_count == 3
++    for call in capture.capture_region.call_args_list:
++        assert call.args[:2] == (bobber_position, 70)
++    for call in mocks["object_detection"].detect_splash.call_args_list:
++        assert call.kwargs["compare_interval"] == fishing_bot_module.splash_motion_compare_interval_seconds
++
++
++def test_bobber_search_screenshots_are_not_saved_by_default(mocks):
++    mocks["object_detection"].find_bobber.return_value = (1, 2)
++    mocks["object_detection"].detect_splash.return_value = True
++    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * (start_delay_seconds + 5) + [True] * 100
++
++    FishingBot().run()
++
++    for call in mocks["screenshot_capture"].capture_screenshot.call_args_list:
++        assert call.kwargs.get("save") is False
++
++
++def test_saves_one_screenshot_when_the_bobber_is_never_found(mocks, monkeypatch):
++    monkeypatch.setattr(fishing_bot_module, "max_bobber_search_attempts", 3)
++    mocks["object_detection"].find_bobber.return_value = None
++    # countdown + IDLE, CASTING, 3 search attempts, then stop
++    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * (start_delay_seconds + 5) + [True] * 100
++
++    FishingBot().run()
++
++    mocks["screenshot_capture"].save_frame.assert_called_once()
++
++
++def test_saves_a_bite_clip_after_reeling_in_and_looting(mocks):
++    order = []
++    mocks["object_detection"].find_bobber.return_value = (5, 6)
++    mocks["object_detection"].last_bobber_height = 50
++    mocks["object_detection"].detect_splash.return_value = True
++    mocks["controls_interaction"].reel_in_bobber.side_effect = lambda *a: order.append("reel")
++    mocks["controls_interaction"].loot_at.side_effect = lambda *a: order.append("loot")
++    mocks["screenshot_capture"].save_bite_clip.side_effect = lambda *a, **k: order.append("clip")
++    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * (start_delay_seconds + 6) + [True] * 100
++
++    FishingBot().run()
++
++    assert order == ["reel", "loot", "clip"]  # never delays the reel-in or the loot click
++    mocks["screenshot_capture"].save_bite_clip.assert_called_once_with("bite", (5, 6), 50)
++    mocks["screenshot_capture"].reset_clip.assert_called()  # cleared before the cast
++    for call in mocks["screenshot_capture"].capture_region.call_args_list:
++        assert call.kwargs["record"] is True
++
++
++def test_state_is_reported_once_per_state_not_once_per_live_frame(mocks):
++    mocks["object_detection"].find_bobber.return_value = (1, 2)
++    mocks["object_detection"].detect_splash.side_effect = [False] * 50 + [True]
++    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * (start_delay_seconds + 4 + 51) + [True] * 100
++
++    state_changes = []
++    FishingBot().run(on_state_change=state_changes.append)
++
++    assert state_changes.count(FishingState.WATCHING_FOR_SPLASH) == 1
++    mocks["controls_interaction"].reel_in_bobber.assert_called_once()
++
++
++def test_live_watch_frames_do_not_use_up_the_iteration_cap(mocks, monkeypatch):
++    monkeypatch.setattr(fishing_bot_module, "max_state_machine_iterations", 6)
++    mocks["object_detection"].find_bobber.return_value = (1, 2)
++    # 200 watch frames would blow a cap of 6 if they counted.
++    mocks["object_detection"].detect_splash.side_effect = [False] * 200 + [True] + [False] * 1000
++    mocks["emergency_stop"].is_stop_requested.return_value = False
++
++    FishingBot().run()
++
++    mocks["controls_interaction"].reel_in_bobber.assert_called_once()
++
++
++def test_live_session_is_closed_when_the_bot_stops(mocks):
++    mocks["emergency_stop"].is_stop_requested.side_effect = [False] * start_delay_seconds + [True] * 100
++
++    FishingBot().run()
++
++    mocks["screenshot_capture"].close_live_session.assert_called_once()
+diff --git a/tests/test_core/test_live_capture.py b/tests/test_core/test_live_capture.py
+new file mode 100644
+index 0000000..f6053dd
+--- /dev/null
++++ b/tests/test_core/test_live_capture.py
+@@ -0,0 +1,139 @@
++"""
++Live splash watch capture: small in-memory grabs around the bobber from a
++reused capture session, and bite clips saved as .npz. Uses a fake mss
++session, so no real display is needed.
++"""
++import numpy as np
++import pytest
++
++import core.screenshot_capture as screenshot_capture_module
++from core.screenshot_capture import ScreenshotCapture
++
++
++class FakeMSS:
++    """Stands in for mss.MSS: grab() returns a BGRA array whose pixels encode the region."""
++    instances = []
++
++    def __init__(self):
++        self.grabs = []
++        self.closed = False
++        self.fail_next = False
++        FakeMSS.instances.append(self)
++
++    def grab(self, region):
++        if self.fail_next:
++            self.fail_next = False
++            raise RuntimeError("stale session")
++        self.grabs.append(dict(region))
++        image = np.zeros((region["height"], region["width"], 4), dtype=np.uint8)
++        image[..., 0] = len(self.grabs) % 256  # changes every grab
++        return image
++
++    def close(self):
++        self.closed = True
++
++
++@pytest.fixture
++def capture(monkeypatch, tmp_path):
++    FakeMSS.instances = []
++    monkeypatch.setattr(screenshot_capture_module, "MSS", FakeMSS)
++    sc = ScreenshotCapture()
++    sc.output_dir = tmp_path
++    sc._last_monitor_rect = {"left": 0, "top": 0, "width": 1920, "height": 1080}
++    return sc
++
++
++def test_live_region_is_centred_on_the_bobber():
++    region = ScreenshotCapture.live_region((500, 400), 50, {"left": 0, "top": 0, "width": 1920, "height": 1080})
++    assert region == {"left": 450, "top": 350, "width": 100, "height": 100}
++
++
++def test_live_region_stays_inside_the_monitor():
++    monitor = {"left": 1920, "top": 0, "width": 1920, "height": 1080}  # second monitor
++    region = ScreenshotCapture.live_region((1925, 1078), 50, monitor)
++    assert region == {"left": 1920, "top": 980, "width": 100, "height": 100}
++
++
++def test_capture_region_reuses_one_session_and_writes_nothing(capture, tmp_path):
++    frames = [capture.capture_region((500, 400), 40) for _ in range(5)]
++
++    assert len(FakeMSS.instances) == 1  # one session for every grab
++    assert len(FakeMSS.instances[0].grabs) == 5
++    assert list(tmp_path.iterdir()) == []  # nothing saved to disk
++    assert frames[0].image.shape == (80, 80, 3)
++    assert frames[0].origin == (460, 360)
++    assert frames[1].timestamp >= frames[0].timestamp
++
++
++def test_capture_region_reopens_a_stale_session_once(capture):
++    capture.capture_region((500, 400), 40)
++    FakeMSS.instances[0].fail_next = True
++
++    frame = capture.capture_region((500, 400), 40)
++
++    assert frame.image.shape == (80, 80, 3)
++    assert FakeMSS.instances[0].closed
++    assert len(FakeMSS.instances) == 2
++
++
++def test_close_live_session_closes_it(capture):
++    capture.capture_region((500, 400), 40)
++    capture.close_live_session()
++    assert FakeMSS.instances[0].closed
++    capture.close_live_session()  # closing twice is harmless
++
++
++def test_bite_clip_round_trips_in_fixture_format(capture, tmp_path):
++    for _ in range(6):
++        capture.capture_region((500, 400), 40, record=True)
++
++    path = capture.save_bite_clip("bite", (500, 400), 52)
++
++    data = np.load(path)
++    assert data["frames"].shape == (6, 80, 80)
++    assert data["frames"].dtype == np.uint8
++    assert data["times"][0] == 0.0 and np.all(np.diff(data["times"]) >= 0)
++    assert tuple(data["origin"]) == (460, 360)
++    assert tuple(data["bobber_position"]) == (500, 400)
++    assert int(data["bobber_height"]) == 52
++
++
++def test_bite_clip_keeps_only_the_last_few_seconds(capture, monkeypatch):
++    clock = iter(np.arange(0, 10, 0.5))
++    monkeypatch.setattr(screenshot_capture_module, "perf_counter", lambda: float(next(clock)))
++    monkeypatch.setattr(screenshot_capture_module, "bite_clip_seconds", 2.0)
++    for _ in range(20):  # 10 seconds of frames
++        capture.capture_region((500, 400), 40, record=True)
++
++    data = np.load(capture.save_bite_clip("bite", (500, 400)))
++
++    assert data["times"][-1] - data["times"][0] <= 2.0
++    assert len(data["frames"]) == 5
++
++
++def test_reset_clip_forgets_frames(capture):
++    capture.capture_region((500, 400), 40, record=True)
++    capture.reset_clip()
++    assert capture.save_bite_clip("bite", (500, 400)) is None
++
++
++def test_old_clips_are_deleted_beyond_the_limit(capture, tmp_path, monkeypatch):
++    monkeypatch.setattr(screenshot_capture_module, "max_saved_bite_clips", 2)
++    for i in range(4):
++        capture.reset_clip()
++        capture.capture_region((500, 400), 40, record=True)
++        monkeypatch.setattr(screenshot_capture_module, "strftime", lambda fmt, i=i: f"t{i}")
++        capture.save_bite_clip("bite", (500, 400))
++
++    assert sorted(p.name for p in tmp_path.glob("clip_*.npz")) == ["clip_t2_bite.npz", "clip_t3_bite.npz"]
++
++
++def test_clear_screenshots_also_removes_clips(capture, tmp_path):
++    capture.capture_region((500, 400), 40, record=True)
++    capture.save_bite_clip("bite", (500, 400))
++    frame = capture.capture_region((500, 400), 40)
++    capture.save_frame(frame, "bobber_not_found_000001")
++
++    capture.clear_screenshots()
++
++    assert list(tmp_path.iterdir()) == []
+diff --git a/tests/test_core/test_object_detection.py b/tests/test_core/test_object_detection.py
+index d0157bb..9d50801 100644
+--- a/tests/test_core/test_object_detection.py
++++ b/tests/test_core/test_object_detection.py
+@@ -735,3 +735,84 @@ def test_uses_usual_offset_when_bobber_image_is_unclear_below_cog(objects):
+     (cog_x, cog_y), scale = object_detection.find_bobber_marker(frame)
+     assert position == (cog_x + round(bobber_offset_from_marker[0] * scale),
+                         cog_y + round(bobber_offset_from_marker[1] * scale))
++
++
++# --- Live splash watch: frames far closer together than the tuning spacing ---
++
++def load_sequence_with_times(name):
++    """Like load_sequence(), but each frame carries its real capture time."""
++    data = np.load(FIXTURES_DIR / name)
++    origin = tuple(int(v) for v in data["origin"])
++    return [ScreenshotFrame(image=cv2.cvtColor(g, cv2.COLOR_GRAY2BGR), timestamp=float(t), origin=origin)
++            for g, t in zip(data["frames"], data["times"])]
++
++
++def as_live_frames(frames, repeats=3):
++    """
++    Simulates a 30fps live watch from a 10fps capture: each real frame is
++    shown `repeats` times, ~0.033s apart (like a game frame held between
++    grabs). Comparisons must still come out as at 10fps.
++    """
++    live = []
++    for frame in frames:
++        for k in range(repeats):
++            live.append(ScreenshotFrame(image=frame.image, timestamp=frame.timestamp + k * 0.1 / repeats,
++                                        origin=frame.origin))
++    return live
++
++
++@pytest.mark.parametrize("name, position, height, bite_window", [
++    ("real_far_bite_sequence.npz", (1072, 153), 45, (31.25, 31.9)),
++    ("real_rustdesk_bite_sequence.npz", (832, 700), 57, (29.05, 29.6)),
++])
++def test_live_watch_catches_real_bites_at_30fps(objects, name, position, height, bite_window):
++    object_detection = objects['object_detection']
++    object_detection.reset_splash_watch()
++    object_detection.last_bobber_height = height
++
++    detected_at = None
++    for frame in as_live_frames(load_sequence_with_times(name)):
++        if object_detection.detect_splash(frame, position, mode="motion", compare_interval=0.1):
++            detected_at = frame.timestamp
++            break
++
++    assert detected_at is not None, "missed the bite"
++    assert bite_window[0] <= detected_at <= bite_window[1], f"detected at {detected_at:.2f}s"
++
++
++@pytest.mark.parametrize("name, position, height", [
++    ("real_drift_no_bite_sequence.npz", (869, 220), 62),
++    ("real_rustdesk_no_bite_sequence.npz", (926, 701), 51),
++])
++def test_live_watch_has_no_false_bites_at_30fps(objects, name, position, height):
++    object_detection = objects['object_detection']
++    object_detection.reset_splash_watch()
++    object_detection.last_bobber_height = height
++
++    results = [object_detection.detect_splash(frame, position, mode="motion", compare_interval=0.1)
++               for frame in as_live_frames(load_sequence_with_times(name))]
++
++    assert not any(results)
++
++
++def test_live_watch_learns_baseline_over_the_same_time_as_before(objects):
++    """At 30fps the baseline must still take ~4 x 0.1s to learn, not 4 frames."""
++    object_detection = objects['object_detection']
++    object_detection.reset_splash_watch()
++    object_detection.last_bobber_height = 57
++    frames = as_live_frames(load_sequence_with_times("real_rustdesk_no_bite_sequence.npz"))
++
++    for frame in frames[:9]:  # 0.3s of live frames
++        object_detection.detect_splash(frame, (926, 701), mode="motion", compare_interval=0.1)
++
++    assert object_detection.last_motion_check["learning"] is True
++    assert len(object_detection._motion_baseline_diffs) <= 3
++
++
++def test_splash_watch_radius_covers_the_watch_area_plus_margin(objects):
++    object_detection = objects['object_detection']
++    object_detection.reset_splash_watch()
++    object_detection.last_bobber_height = 57
++    from support.constants import live_capture_margin, splash_region_radius
++    expected = max(object_detection.motion_radius_for_bobber_height(57), splash_region_radius) + live_capture_margin
++    assert object_detection.splash_watch_radius() == expected
+-- 
+2.43.0
+
